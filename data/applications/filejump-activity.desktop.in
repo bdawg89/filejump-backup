@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FileJump Backup
+Comment=See what is being backed up right now
+Exec=@BINDIR@/filejump-tray --activity
+Icon=filejump-backup
+Categories=Utility;
+Terminal=false

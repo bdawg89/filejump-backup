@@ -1,0 +1,423 @@
+# FileJump Backup
+
+OneDrive-style backup for Linux, built on [rclone](https://rclone.org). It backs up a folder (normally
+your home folder) to **any rclone remote**: FileJump, Google Drive, Dropbox, S3, WebDAV, SFTP and so on.
+
+- **Automatic:** changed files go up every 15 minutes, and a full backup runs every night.
+- **Version history:** changed and deleted files are kept for a year (configurable). Restore with a right-click.
+- **Free up space:** turn files into online-only `.cloud` placeholders; double-click one to get the file back.
+- **Badges in Nautilus:** each file shows backed up, waiting to upload, or online only.
+- **Panel icon** with a live **Activity** window showing what's uploading, how fast, and how long is left.
+- **Never-delete folders:** e.g. deleting a photo from `~/Pictures` never deletes it from the backup.
+- **Notifications** when a backup finishes or fails.
+
+Contents:
+- [Requirements](#requirements)
+- [Install](#install)
+- [Everyday use](#everyday-use)
+- [What gets backed up, and when](#what-gets-backed-up-and-when)
+- [Where things are in the cloud](#where-things-are-in-the-cloud)
+- [Configuration](#configuration)
+- [Command line](#command-line)
+- [Common tasks](#common-tasks)
+- [Troubleshooting](#troubleshooting)
+- [Security](#security)
+- [How it works](#how-it-works)
+- [Installed files](#installed-files)
+- [Uninstall](#uninstall)
+- [Limitations](#limitations)
+- [Development](#development)
+
+---
+
+## Requirements
+
+| | Needed for | Debian / Ubuntu | Fedora | Arch |
+|---|---|---|---|---|
+| **rclone 1.53+** | everything | `rclone` | `rclone` | `rclone` |
+| **Python 3.9+** | everything | `python3` | `python3` | `python` |
+| GnuPG | storing an encrypted rclone config's password | `gnupg` | `gnupg2` | `gnupg` |
+| PyGObject + GTK 3 | panel icon, Activity window, notifications | `python3-gi gir1.2-gtk-3.0` | `python3-gobject gtk3` | `python-gobject gtk3` |
+| Ayatana AppIndicator | panel icon | `gir1.2-ayatanaappindicator3-0.1` | `libayatana-appindicator-gtk3` | `libayatana-appindicator` |
+| nautilus-python | badges and right-click menu | `python3-nautilus` | `nautilus-python` | `python-nautilus` |
+| zenity | dialogs (confirmations, version list) | `zenity` | `zenity` | `zenity` |
+| xdg-utils, shared-mime-info | opening `.cloud` files | `xdg-utils shared-mime-info` | same | same |
+
+Also needed:
+- **systemd** (user services), for the schedule.
+- **A desktop:** the panel icon works on KDE, COSMIC, Cinnamon, MATE, Xfce and Budgie. On **GNOME**, install the
+  *AppIndicator and KStatusNotifierItem Support* extension (Ubuntu has it by default).
+- **Nautilus** (GNOME Files) for badges and the right-click menu. Other file managers still get everything else.
+
+The installer checks all of this and prints the exact install command for your system.
+
+Tested on Pop!_OS 24.04 (COSMIC). The installer and tests also run on Debian 12, Ubuntu 24.04, Fedora 41
+and Arch.
+
+---
+
+## Install
+
+1. **Set up rclone for your cloud storage** (skip if `rclone listremotes` already shows it):
+
+   ```bash
+   rclone config
+   ```
+
+   See [rclone's docs](https://rclone.org/docs/) for your provider. If you want your backup encrypted
+   in the cloud, set up a [crypt remote](https://rclone.org/crypt/) on top and back up to that.
+
+2. **Install**:
+
+   ```bash
+   ./install.sh --install-deps
+   ```
+
+   `--install-deps` installs missing packages with `sudo`; leave it out to just be told what's missing.
+   Everything else installs into your home folder (`~/.local`); nothing system-wide is changed.
+
+3. **Answer the setup questions.** Setup starts by itself. It asks:
+   - which rclone remote to use, and the folder names on it;
+   - which folder to back up (default: your home folder);
+   - which folders should never have deletions copied to the backup;
+   - how long to keep old versions, and when to run the nightly backup;
+   - for an encrypted rclone config: the password, which it stores GPG-encrypted so backups can run
+     while you're away.
+
+   It then checks everything works and turns on the schedule. Run `filejump setup` again any time to
+   change your answers.
+
+4. **Restart Nautilus** (`nautilus -q`) to see the badges. The panel icon starts by itself, and at
+   every login.
+
+Options: `--no-gui` (servers: no panel icon, badges or dialogs), `--no-setup`, `--no-enable`,
+`--prefix DIR`, `--yes`. **Upgrade** by running `./install.sh` again from a newer copy. Your config,
+history and state are kept.
+
+---
+
+## Everyday use
+
+### Panel icon
+
+The icon shows one of four states: **backed up**, **syncing**, **paused**, or **error** (the last sync
+failed, and nothing has succeeded since). Its menu:
+
+- **Status line:** e.g. "Uploading 2 files · 92% · 5 h left". Click it for the Activity window.
+- **Last synced …**
+- **Show activity…**
+- **Sync now:** uploads changed files now, and ends a pause.
+- **Pause syncing:** for 2, 8 or 24 hours. Pausing also skips the nightly backup.
+- **Resume syncing:** ends the pause and syncs now.
+- **Open my files** and **View backup log**.
+
+### Activity window
+
+Open it from the panel menu, or **FileJump Backup** in your app launcher. It shows:
+- overall progress, speed and time left;
+- every file uploading now, with its own progress bar;
+- the last 40 files synced, or why one failed. Click a file to show it in Nautilus.
+
+### Badges (Nautilus)
+
+| Badge | Meaning |
+|---|---|
+| Green tick | Backed up: the cloud has this file at the same size |
+| Blue arrows | Waiting to upload: new or changed since the last upload |
+| Cloud | Online only: double-click to download |
+| none | Excluded from the backup on purpose, or the backup hasn't been listed yet (after the first nightly run) |
+
+### Right-click menu (Nautilus)
+
+| Item | What it does |
+|---|---|
+| **Back up now** | Uploads the selected files or folders immediately |
+| **Free up space** | Moves them to the cloud and leaves small `name.cloud` placeholders |
+| **Always keep on this device** | Downloads online-only files back (placeholders, or whole folders) |
+| **Version history…** | One file: lists older versions. Pick one and click **Restore**. |
+
+**Placeholders (`.cloud`)** are tiny files. You can move and rename them; the file downloads to wherever
+the placeholder is, under its new name. A download won't overwrite a different file with the same name.
+
+**Restoring a version** replaces the file on your computer. The current version is saved to the history
+first, so a restore can be undone.
+
+---
+
+## What gets backed up, and when
+
+| When | What happens |
+|---|---|
+| **Every 15 minutes** (`quick_sync_minutes`) | Files **created or changed** since the last run are uploaded |
+| **Nightly at 02:00** (`nightly_time`) | Full sync: uploads changes, and moves files you deleted out of the backup into the version history. Then lists the backup for the badges and drops versions older than `keep_versions_days`. If the computer was off, it runs at the next start-up. |
+| **Back up now** | Right away |
+
+- **Never-delete folders** (`never_delete`, e.g. `Pictures, Documents`): deleting a file there never
+  removes it from the backup. Everywhere else, the nightly sync moves deleted files into the version
+  history, where they stay for `keep_versions_days`.
+- **Excluded** files are never uploaded. The list is in `~/.config/filejump-backup/excludes.txt`, using
+  [rclone filter patterns](https://rclone.org/filtering/): `/foo/**` is a folder at the top,
+  `foo/**` is any folder named foo, and `*.iso` matches by name. The default excludes:
+  - caches, `node_modules` and `__pycache__`
+  - Flatpak and Snap data
+  - the Trash
+  - virtual machines
+  - browser caches
+  - Steam games
+
+  The app's own logs and state are always excluded.
+- **One backup at a time.** A 15-minute sync that comes due while another backup runs is skipped. The
+  nightly backup waits up to `nightly_wait_hours` (2) for a running sync, then skips that night; the
+  system log shows this. Right-click actions wait 2 minutes, then say a backup is running.
+
+---
+
+## Where things are in the cloud
+
+| Setting | Default folder | Contents |
+|---|---|---|
+| `remote` | `Backup_<computer>` | Your files, as of the last sync |
+| `archive` | `Backup_<computer>_Versions/YYYY-MM-DD/` | Versions replaced or deleted on that day; Version history reads these |
+| `cloud_only` | `Backup_<computer>_OnlineOnly` | Files made online-only (they're no longer in `remote`) |
+
+Several computers can share one remote. Each gets its own folders.
+
+---
+
+## Configuration
+
+`~/.config/filejump-backup/config.ini`. `filejump setup` writes it. Every setting is explained in
+[`data/config.example.ini`](data/config.example.ini), installed as
+`~/.local/share/filejump-backup/config.example.ini`. After changing the `[schedule]`, run
+`filejump install-units`. Check your changes with `filejump check`.
+
+Exclude list: `~/.config/filejump-backup/excludes.txt`. It applies on the next sync.
+
+---
+
+## Command line
+
+```bash
+filejump setup                 # create or change the config
+filejump check                 # check config, rclone, password, remote and timers
+filejump status                # syncing on/paused, last success, last failure
+filejump sync-now              # upload changed files now (ends a pause)
+filejump pause 8               # pause for 8 hours
+filejump resume
+filejump backup PATH...        # back up these now
+filejump free PATH...          # make online-only
+filejump download PATH...      # bring online-only files back
+filejump open FILE.cloud       # download and open
+filejump history FILE          # version history / restore
+filejump install-units         # rewrite and turn on the timers from the config
+filejump-tray --activity       # the Activity window
+```
+
+Run a backup yourself:
+
+```bash
+systemctl --user start filejump-nightly.service
+```
+
+```bash
+systemctl --user start filejump-sync.service
+```
+
+---
+
+## Common tasks
+
+**Get back a deleted file.** In a never-delete folder it's still in the backup. Otherwise it's in
+`<archive>/<date it was deleted>/…`. Copy it back:
+
+```bash
+rclone copy "mycloud:Backup_laptop_Versions/2026-11-20/Projects/notes.txt" ~/Projects/
+```
+
+(For an encrypted rclone config, first export the password command from your `config.ini`:
+`export RCLONE_PASSWORD_COMMAND="…"`.)
+
+**Restore everything onto a new computer.** Install rclone and set up the same remote, then:
+
+```bash
+rclone copy mycloud:Backup_laptop ~ --progress
+```
+
+```bash
+rclone copy mycloud:Backup_laptop_OnlineOnly ~ --progress
+```
+
+Keep your rclone config password (and the crypt password, if you use crypt) somewhere other than this
+computer, e.g. a password manager. The stored copy can only be unlocked on this computer.
+
+**Change the rclone config password.** Change it with `rclone config`, then run `filejump setup` and
+answer **yes** to storing it.
+
+**Stop everything for a while.** Use the panel icon's **Pause**, or:
+
+```bash
+systemctl --user disable --now filejump-nightly.timer filejump-sync.timer
+```
+
+Turn it back on with `filejump install-units`.
+
+---
+
+## Troubleshooting
+
+**Run the checklist first:**
+
+```bash
+filejump check
+```
+
+**What did the timers do?**
+
+```bash
+systemctl --user list-timers 'filejump-*'
+```
+
+```bash
+journalctl --user -u filejump-nightly -u filejump-sync --since today
+```
+
+**Logs:** `~/.local/state/filejump-backup/logs/backup-YYYY-MM-DD.log`, kept for `keep_logs_days`.
+Search them for `ERROR`.
+
+**Panel icon shows an error.** Open **View backup log**. A file that changes or disappears while it's
+uploading (browser profiles, app databases) doesn't count as a failure; the next sync picks it up. Real
+failures are usually the network or the provider, and the next sync retries.
+
+**No panel icon.**
+- Run `filejump-tray` in a terminal to see why.
+- On GNOME, install the AppIndicator extension.
+- Elsewhere, make sure your panel has a tray / status area applet.
+
+**No badges.**
+- Restart Nautilus with `nautilus -q`.
+- Badges appear after the first nightly backup has listed the cloud. To list it now, run
+  `systemctl --user start filejump-nightly.service`.
+- Check nautilus-python is installed: `filejump check`.
+
+**The Activity window says details come from the log.** Live progress couldn't start for that sync,
+usually because something else is using port 5590. Change `live_progress_port`. Backups work either way.
+
+**"Couldn't decrypt" / rclone asks for a password.** The stored password no longer matches. Run
+`filejump setup` and store it again.
+
+---
+
+## Security
+
+- **Your backup is only as private as the remote.** Use an rclone [crypt](https://rclone.org/crypt/)
+  remote for end-to-end encryption.
+- **Your home folder includes secrets:** `~/.ssh`, `~/.gnupg`, browser profiles, and `rclone.conf`.
+  With the defaults, they're backed up, along with the GPG key and the encrypted rclone password that
+  key unlocks. So anyone who can read the backup can unlock your rclone config. Either use crypt, or add
+  `/.gnupg/**` and `/.config/rclone/**` to the excludes.
+- **The stored rclone password** is encrypted to a dedicated GPG key with no passphrase, so backups can
+  run unattended. Anyone logged in as you on this computer can decrypt it. That's the same as the access
+  rclone itself needs.
+- **Live progress** listens on `127.0.0.1` only. It needs a random password stored in
+  `~/.local/state/filejump-backup/rc-token`, which only you can read.
+- **No root:** everything runs as your user.
+
+---
+
+## How it works
+
+- **Comparing files:** rclone compares by size, plus modification time and checksums where the remote
+  supports them. The badges and the 15-minute sync compare by size, which works on every remote. A
+  same-size edit is caught by the nightly sync on remotes with modification times or hashes.
+- **15-minute sync** (`filejump-sync`):
+  1. Walks the source, skipping excluded folders, for files whose modified *or* changed time is newer
+     than the last run. The changed time catches copies that keep an old date.
+  2. Uploads just those with `rclone copy --files-from-raw --no-traverse`.
+  3. If rclone reports errors, checks the remote. A file only counts as failed if it didn't change.
+- **Nightly** (`filejump-nightly`):
+  1. `rclone sync --backup-dir <archive>/<date>`, skipping never-delete folders.
+  2. `rclone copy` for the never-delete folders.
+  3. Streams `rclone lsf -R` into `manifest.sqlite`.
+  4. Deletes archive versions older than `keep_versions_days`.
+- **Locking:** every backup takes a `flock` lock, so they never overlap.
+- **Free up space:**
+  1. Uploads anything missing.
+  2. Moves files server-side from `remote` to `cloud_only` and checks their sizes there.
+  3. Replaces each local file with a placeholder, unless it changed meanwhile.
+
+  Download reverses this. Placeholders have a `FILEJUMP-CLOUD-PLACEHOLDER` header and their own file
+  type (`application/x-filejump-cloud`), which opens with `filejump open`.
+- **Live progress:** uploads run with rclone's remote control on `127.0.0.1:<live_progress_port>`. The
+  Activity window polls `core/stats` every second. Without it, the window reads rclone's progress lines
+  from the log.
+
+**Provider-specific notes:**
+- **Server-side moves:** Free up space and Download move files on the server. On remotes without
+  server-side move (some WebDAV and SFTP setups), rclone downloads and re-uploads instead, which is slower.
+- **Version history and Free up space** need `archive`, `cloud_only` and `remote` on the same remote.
+
+---
+
+## Installed files
+
+| Path | What |
+|---|---|
+| `~/.local/bin/filejump` | CLI; also what the menu and placeholders run |
+| `~/.local/bin/filejump-sync`, `filejump-nightly` | The two backup jobs |
+| `~/.local/bin/filejump-tray` | Panel icon and Activity window |
+| `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`) |
+| `~/.local/share/nautilus-python/extensions/filejump_backup.py` | Nautilus badges and menu |
+| `~/.local/share/filejump-backup/` | Default excludes, example config, this README, the list of installed files |
+| `~/.local/share/{icons,mime,applications}/…` | Icons, the `.cloud` file type, launchers |
+| `~/.config/systemd/user/filejump-{nightly,sync}.{service,timer}` | Schedule (written by `filejump install-units`) |
+| `~/.config/autostart/filejump-tray.desktop` | Starts the panel icon at login |
+| `~/.config/filejump-backup/` | `config.ini`, `excludes.txt`, `rclone-pass.gpg` |
+| `~/.local/state/filejump-backup/` | `manifest.sqlite`, last success/failure, pause, live-progress token; `logs/` |
+
+---
+
+## Uninstall
+
+```bash
+./uninstall.sh
+```
+
+This removes the app and its timers. It keeps your config, logs and state; add `--purge` to delete
+those too. **Your cloud backup is never touched.**
+
+---
+
+## Limitations
+
+- **Deletes and renames** reach the backup at the nightly run; the 15-minute sync only uploads.
+- **Not instant:** it checks every few minutes rather than watching every folder, because large home
+  folders exceed Linux's file-watch limit.
+- **Remotes without modification times or hashes** (e.g. some WebDAV services) can't notice an edit
+  that leaves a file exactly the same size.
+- **Interrupted uploads restart from the beginning** on most remotes.
+- **Badges need Nautilus.** Dolphin, Nemo, Thunar and COSMIC Files don't get badges or the menu.
+- **Online-only files** are in `cloud_only`, outside the version history, until you download them again.
+
+---
+
+## Development
+
+```bash
+python3 tests/test_e2e.py
+```
+
+```bash
+tests/test_install.sh
+```
+
+```bash
+tests/test_distros.sh
+```
+
+1. **`test_e2e.py`** is the end-to-end test. It uses local folders as the "remote" and needs only
+   Python and rclone.
+2. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
+   uninstalls.
+3. **`test_distros.sh`** runs the first two in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
+
+All code runs straight from a checkout too: `bin/filejump check`.

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FileJump Backup
+Comment=Backup status in the panel
+Icon=filejump-backup
+Exec=@BINDIR@/filejump-tray
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

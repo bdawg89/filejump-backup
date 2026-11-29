@@ -1,0 +1,758 @@
+#!/usr/bin/env python3
+"""FileJump Backup: back up a folder to any rclone remote, OneDrive-style.
+
+  filejump setup              create or change the config (asks questions)
+  filejump check              check the config, rclone, the password and the remote
+  filejump status             syncing on/paused, last success, last failure
+  filejump sync-now           sync changed files now (also ends a pause)
+  filejump pause HOURS        pause syncing
+  filejump resume             resume syncing and sync now
+  filejump backup PATH...     back up these files/folders now
+  filejump free PATH...       keep files online only (Free up space)
+  filejump download PATH...   bring online-only files back (Always keep on this device)
+  filejump open PLACEHOLDER   download an online-only file and open it
+  filejump history FILE       pick an older version and restore it
+  filejump install-units [--no-enable]   (re)write the systemd timers from the config
+  filejump notify SUMMARY [BODY] [URGENCY]
+  filejump version
+"""
+import contextlib
+import getpass
+import html
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+LIBDIR = "@LIBDIR@"
+if LIBDIR.startswith("@"):  # running from a source checkout
+    LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
+sys.path.insert(0, LIBDIR)
+import fjbackup as fj  # noqa: E402
+
+LOCK_WAIT = 120
+
+
+class UI:
+    """zenity dialogs when there's a desktop session, plain text in a terminal otherwise."""
+
+    def __init__(self):
+        self.gui = bool((os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")) and shutil.which("zenity"))
+        self._prog = None
+
+    def _z(self, *args):
+        return subprocess.run(["zenity", "--title", fj.APP_NAME, *args], capture_output=True, text=True)
+
+    def info(self, msg):
+        self.done()
+        self._z("--info", "--no-markup", "--text", msg) if self.gui else print(msg)
+
+    def error(self, msg):
+        self.done()
+        self._z("--error", "--no-markup", "--text", msg) if self.gui else print(msg, file=sys.stderr)
+
+    def question(self, msg, ok="OK"):
+        self.done()
+        if self.gui:
+            return self._z("--question", "--no-markup", "--ok-label", ok, "--cancel-label", "Cancel", "--text", msg).returncode == 0
+        if not sys.stdin.isatty():
+            return False
+        return input(msg + " [y/N] ").strip().lower() in ("y", "yes")
+
+    def choose(self, text, columns, rows, ok):
+        """rows are (id, *visible columns); returns the chosen id or None."""
+        self.done()
+        if not self.gui:
+            for i, row in enumerate(rows, 1):
+                print(f"{i}) " + "  ".join(row[1:]))
+            pick = input("Number (blank to cancel): ").strip() if sys.stdin.isatty() else ""
+            return rows[int(pick) - 1][0] if pick.isdigit() and 0 < int(pick) <= len(rows) else None
+        args = ["--list", "--text", html.escape(text), "--ok-label", ok, "--width", "520", "--height", "380",
+                "--hide-column", str(len(columns) + 1), "--print-column", str(len(columns) + 1)]
+        for c in columns:
+            args += ["--column", c]
+        args += ["--column", "id"]
+        for row in rows:
+            args += [*row[1:], row[0]]
+        r = self._z(*args)
+        if r.returncode != 0:
+            return None
+        return r.stdout.strip().split("|")[0] or None
+
+    def progress(self, text):
+        if not self.gui:
+            print(text)
+            return
+        if self._prog is None:
+            self._prog = subprocess.Popen(["zenity", "--title", fj.APP_NAME, "--progress", "--pulsate",
+                                           "--auto-close", "--no-cancel", "--width", "420", "--text", ""],
+                                          stdin=subprocess.PIPE, text=True)
+        try:
+            self._prog.stdin.write("# " + html.escape(text) + "\n")
+            self._prog.stdin.flush()
+        except BrokenPipeError:
+            pass
+
+    def done(self):
+        if self._prog is not None:
+            try:
+                self._prog.stdin.write("100\n")
+                self._prog.stdin.close()
+            except BrokenPipeError:
+                pass
+            self._prog.wait()
+            self._prog = None
+
+
+ui = UI()
+
+
+class Abort(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def backup_lock():
+    fd = fj.acquire_lock(0)
+    if fd is None:
+        ui.progress("Waiting for the backup that's running to finish…")
+        fd = fj.acquire_lock(LOCK_WAIT)
+    if fd is None:
+        raise Abort("A backup is running right now. Try again when it finishes.")
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def check(result, what):
+    if result.returncode != 0:
+        tail = (result.stderr.strip().splitlines() or ["see the backup log"])[-1]
+        raise Abort(f"{what} failed: {tail}")
+
+
+def plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+# ---------- back up now ----------
+
+def cmd_backup(paths):
+    files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
+    if not files:
+        ui.info("There's nothing here that gets backed up (it's empty or excluded).")
+        return
+    sizes = {r: os.path.getsize(a) for a, r in files}
+    with backup_lock():
+        ui.progress(f"Backing up {plural(len(files), 'file')}…")
+        check(fj.with_list(list(sizes), "copy", fj.HOME, fj.REMOTE, "--no-traverse",
+                           "--backup-dir", fj.archive_dir_name(), *fj.transfer_flags()), "Backup")
+        fj.manifest_update(upsert=sizes.items())
+    ui.done()
+    fj.notify("Backed up", f"{plural(len(files), 'file')} ({fj.human_size(sum(sizes.values()))})")
+
+
+# ---------- free up space ----------
+
+def cmd_free(paths):
+    files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
+    if not files:
+        ui.info("There's nothing here to free up. Files that are excluded from the backup, "
+                "or already online-only, stay as they are.")
+        return
+    st = {r: os.lstat(a) for a, r in files}
+    total = sum(s.st_size for s in st.values())
+    if not ui.question(f"Free up {fj.human_size(total)} by making {plural(len(files), 'file')} online-only?\n\n"
+                       f"They'll be removed from this computer and kept only in {fj.CLOUD_NAME}. "
+                       "You can download them again any time by double-clicking them.", ok="Free up space"):
+        return
+    rels = list(st)
+    with backup_lock():
+        ui.progress("Checking the backup…")
+        remote = fj.remote_sizes(fj.REMOTE, rels)
+        missing = [r for r in rels if remote.get(r) != st[r].st_size]
+        if missing:
+            ui.progress(f"Uploading {plural(len(missing), 'file')} that weren't backed up yet…")
+            fj.with_list(missing, "copy", fj.HOME, fj.REMOTE, "--no-traverse",
+                         "--backup-dir", fj.archive_dir_name(), *fj.transfer_flags())
+            remote.update(fj.remote_sizes(fj.REMOTE, missing))
+        ready = [r for r in rels if remote.get(r) == st[r].st_size]
+        if not ready:
+            raise Abort("Couldn't confirm any of these files are in the backup, so nothing was removed.")
+
+        ui.progress("Moving files to online-only storage…")
+        fj.with_list(ready, "move", fj.REMOTE, fj.CLOUD_ONLY, "--no-traverse", *fj.transfer_flags())
+        cloud = fj.remote_sizes(fj.CLOUD_ONLY, ready)
+
+        freed, put_back = [], []
+        for r in ready:
+            if cloud.get(r) != st[r].st_size:
+                continue
+            path = os.path.join(fj.HOME, r)
+            now = os.lstat(path)
+            if (now.st_size, now.st_mtime_ns) != (st[r].st_size, st[r].st_mtime_ns) or \
+                    os.path.lexists(path + fj.PLACEHOLDER_SUFFIX):
+                put_back.append(r)
+                continue
+            fj.write_placeholder(path + fj.PLACEHOLDER_SUFFIX, r, st[r].st_size)
+            os.remove(path)
+            freed.append(r)
+        if put_back:
+            fj.with_list(put_back, "move", fj.CLOUD_ONLY, fj.REMOTE, "--no-traverse")
+        fj.manifest_update(delete=freed)
+    ui.done()
+
+    freed_bytes = sum(st[r].st_size for r in freed)
+    left = len(files) - len(freed)
+    if freed:
+        fj.notify("Freed up space", f"{fj.human_size(freed_bytes)} — {plural(len(freed), 'file')} now online-only")
+    if left:
+        ui.info(f"Freed up {fj.human_size(freed_bytes)}. {plural(left, 'file')} stayed on this computer because "
+                f"they couldn't be confirmed in {fj.CLOUD_NAME} or changed while freeing up space.")
+
+
+# ---------- download (always keep on this device) ----------
+
+def placeholders_in(paths):
+    for p in paths:
+        if os.path.isdir(p) and not os.path.islink(p):
+            for dirpath, _, filenames in os.walk(p):
+                for n in filenames:
+                    full = os.path.join(dirpath, n)
+                    if fj.is_placeholder(full):
+                        yield full
+        elif fj.is_placeholder(p):
+            yield os.path.abspath(p)
+
+
+def cmd_download(paths):
+    """Returns the local paths that were downloaded."""
+    entries, conflicts = [], []
+    for ph in placeholders_in(paths):
+        ph_rel = fj.rel_of(ph)
+        if ph_rel is None:
+            continue
+        stored, size = fj.read_placeholder(ph)
+        target = ph_rel[:-len(fj.PLACEHOLDER_SUFFIX)]
+        if os.path.lexists(os.path.join(fj.HOME, target)):
+            conflicts.append(target)
+        else:
+            entries.append((ph, ph_rel, stored, target, size))
+    if not entries:
+        if conflicts:
+            ui.error("A file with the same name already exists, so nothing was downloaded:\n" + "\n".join(conflicts))
+        else:
+            ui.info("There are no online-only files here.")
+        return []
+
+    with backup_lock():
+        ui.progress(f"Downloading {plural(len(entries), 'file')} from {fj.CLOUD_NAME}…")
+        same = [e for e in entries if e[2] == e[3]]
+        renamed = [e for e in entries if e[2] != e[3]]
+        if same:
+            fj.with_list([e[2] for e in same], "copy", fj.CLOUD_ONLY, fj.HOME, "--no-traverse", *fj.transfer_flags())
+        for e in renamed:
+            fj.rclone("copyto", f"{fj.CLOUD_ONLY}/{e[2]}", os.path.join(fj.HOME, e[3]))
+        got = [e for e in entries if os.path.isfile(os.path.join(fj.HOME, e[3]))
+               and os.path.getsize(os.path.join(fj.HOME, e[3])) == e[4]]
+
+        # Put the cloud copy back into the backup (server-side, no re-upload).
+        backed = []
+        got_same = [e for e in got if e[2] == e[3]]
+        if got_same and fj.with_list([e[2] for e in got_same], "move", fj.CLOUD_ONLY, fj.REMOTE,
+                                     "--no-traverse").returncode == 0:
+            backed += got_same
+        for e in got:
+            if e[2] != e[3] and fj.rclone("moveto", f"{fj.CLOUD_ONLY}/{e[2]}", f"{fj.REMOTE}/{e[3]}").returncode == 0:
+                backed.append(e)
+        fj.manifest_update(upsert=[(e[3], e[4]) for e in backed])
+
+        for e in got:
+            os.remove(e[0])
+        if got:  # tidy the placeholder copies the backup picked up
+            fj.with_list([e[1] for e in got], "delete", fj.REMOTE, "--no-traverse")
+    ui.done()
+
+    failed = len(entries) - len(got)
+    if got:
+        fj.notify("Downloaded", f"{plural(len(got), 'file')} kept on this device "
+                                f"({fj.human_size(sum(e[4] for e in got))})")
+    if failed or conflicts:
+        ui.error(f"{plural(failed + len(conflicts), 'file')} couldn't be downloaded"
+                 + (" because a file with the same name already exists" if conflicts and not failed else "")
+                 + ". Check your connection and try again.")
+    return [os.path.join(fj.HOME, e[3]) for e in got]
+
+
+def cmd_open(paths):
+    for p in cmd_download(paths[:1]):
+        subprocess.Popen(["xdg-open", p], start_new_session=True)
+
+
+# ---------- version history ----------
+
+def version_label(dirname):
+    try:
+        if len(dirname) == 10:
+            return f"Replaced on {datetime.strptime(dirname, '%Y-%m-%d'):%a %d %b %Y}"
+        return f"Replaced on {datetime.strptime(dirname, '%Y-%m-%d-%H%M%S'):%a %d %b %Y, %H:%M}"
+    except ValueError:
+        return dirname
+
+
+def cmd_history(paths):
+    path = os.path.abspath(paths[0])
+    rel = fj.rel_of(path)
+    if rel is None or not fj.is_regular(path) or fj.is_placeholder(path):
+        ui.info(f"Version history works on files in {fj.HOME} that are on this computer.")
+        return
+    name = os.path.basename(path)
+    ui.progress(f"Looking up versions of {name}…")
+    r = fj.rclone("lsf", "--dirs-only", fj.ARCHIVE_ROOT)
+    check(r, "Looking up versions")
+    dirs = [d.rstrip("/") for d in r.stdout.splitlines() if d.strip()]
+    versions = fj.remote_sizes(fj.ARCHIVE_ROOT, [f"{d}/{rel}" for d in dirs])
+    if not versions:
+        ui.info(f"No older versions of “{name}” are saved yet.\n\n"
+                "An older version is kept for a year whenever a backed-up file is changed or deleted.")
+        return
+    rows = [(k.split("/", 1)[0], version_label(k.split("/", 1)[0]), fj.human_size(v))
+            for k, v in sorted(versions.items(), reverse=True)]
+    current = fj.remote_sizes(fj.REMOTE, [rel]).get(rel)
+    local_size = os.path.getsize(path)
+    text = f"Older versions of “{name}”. Current file: {fj.human_size(local_size)}" + \
+           ("" if current == local_size else " (not backed up yet)") + \
+           ".\nRestoring replaces the current file; the current file is saved as a version first."
+    chosen = ui.choose(text, ["Version", "Size"], rows, ok="Restore")
+    if not chosen:
+        return
+    restore(path, rel, chosen, versions[f"{chosen}/{rel}"])
+
+
+def restore(path, rel, version_dir, version_size):
+    with backup_lock():
+        ui.progress("Saving the current file as a version…")
+        save = f"{datetime.now():%Y-%m-%d}"
+        if fj.remote_sizes(fj.ARCHIVE_ROOT, [f"{save}/{rel}"]):
+            save = f"{datetime.now():%Y-%m-%d-%H%M%S}"
+        # Upload the local file rather than moving FileJump's copy: sizes match after a same-size edit.
+        check(fj.rclone("copyto", path, f"{fj.ARCHIVE_ROOT}/{save}/{rel}"), "Saving the current version")
+
+        ui.progress("Restoring the older version…")
+        tmp = path + ".filejump-restore"
+        check(fj.rclone("copyto", f"{fj.ARCHIVE_ROOT}/{version_dir}/{rel}", tmp), "Downloading the older version")
+        if os.path.getsize(tmp) != version_size:
+            os.remove(tmp)
+            raise Abort("The downloaded version was incomplete, so the current file was left as it was.")
+        os.replace(tmp, path)
+        if fj.rclone("copyto", f"{fj.ARCHIVE_ROOT}/{version_dir}/{rel}", f"{fj.REMOTE}/{rel}").returncode == 0:
+            fj.manifest_update(upsert=[(rel, version_size)])
+    ui.done()
+    fj.notify("Version restored", f"{os.path.basename(path)} — {version_label(version_dir).lower()}")
+
+
+# ---------- sync control ----------
+
+def start_quick_sync():
+    subprocess.run(["systemctl", "--user", "start", "--no-block", f"{fj.SYNC_UNIT}.service"])
+
+
+def cmd_sync_now(_):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(fj.PAUSED_FILE)
+    start_quick_sync()
+
+
+def cmd_pause(args):
+    hours = float(args[0]) if args else 2
+    until = int(time.time() + hours * 3600)
+    fj.write_state("paused-until", str(until))
+    fj.notify("Syncing paused", f"Resumes automatically at {datetime.fromtimestamp(until):%H:%M on %a %d %b}",
+              icon="filejump-tray-paused")
+
+
+def cmd_resume(_):
+    cmd_sync_now(None)
+    fj.notify("Syncing resumed")
+
+
+def cmd_status(_):
+    paused = fj.paused_until()
+    ok = max(fj.read_time("last-success"), fj.read_time("quick-last-success"))
+    bad = max(fj.read_time("last-failure"), fj.read_time("quick-last-failure"))
+    fmt = lambda t: datetime.fromtimestamp(t).strftime("%a %d %b %H:%M") if t else "never"  # noqa: E731
+    print(f"Paused until: {fmt(paused)}" if paused else "Syncing: on")
+    print(f"Last successful sync: {fmt(ok)}")
+    print(f"Last failure: {fmt(bad)}" + ("  <-- newer than last success" if bad > ok else ""))
+
+
+def cmd_notify(args):
+    fj.notify(args[0], args[1] if len(args) > 1 else "", int(args[2]) if len(args) > 2 else 1,
+              icon="filejump-tray-error" if len(args) > 2 and args[2] == "2" else "filejump-tray-ok")
+
+
+# ---------- setup / check / timers ----------
+
+PASSWORD_KEY = "filejump-backup@localhost"
+MIN_RCLONE = (1, 53)
+
+
+def ask(prompt, default=""):
+    answer = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
+    return answer or default
+
+
+def yes(prompt, default=True):
+    answer = input(f"{prompt} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+    return default if not answer else answer in ("y", "yes")
+
+
+def rclone_plain(*args, env=None, **kw):
+    """rclone without logging/live progress, for setup and checks."""
+    cmd = [fj.RCLONE, *args] + (["--config", fj.RCLONE_CONFIG] if fj.RCLONE_CONFIG else [])
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, **kw)
+
+
+def rclone_version():
+    try:
+        out = rclone_plain("version", stdin=subprocess.DEVNULL).stdout
+    except OSError:
+        return None
+    import re
+    m = re.search(r"rclone v(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def rclone_config_path():
+    r = rclone_plain("config", "file", stdin=subprocess.DEVNULL)
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def rclone_config_encrypted(path):
+    try:
+        with open(path, "rb") as f:
+            return b"RCLONE_ENCRYPT_V" in f.read(4096)
+    except OSError:
+        return False
+
+
+def password_env(command):
+    env = dict(os.environ)
+    if command:
+        env["RCLONE_PASSWORD_COMMAND"] = command
+    return env
+
+
+def setup_password():
+    """Store the rclone config password GPG-encrypted, so backups can run unattended. Returns the command."""
+    if not shutil.which("gpg"):
+        print("gpg isn't installed. Install it (package gnupg / gnupg2) and run setup again.")
+        return ""
+    if subprocess.run(["gpg", "--list-secret-keys", PASSWORD_KEY], capture_output=True).returncode != 0:
+        print("Creating a GPG key just for this (no passphrase, so backups can run while you're away)…")
+        r = subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
+                            f"FileJump Backup <{PASSWORD_KEY}>", "default", "default", "never"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print("Couldn't create the key:", (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+            return ""
+    out = os.path.join(fj.CONFIG_DIR, "rclone-pass.gpg")
+    os.makedirs(fj.CONFIG_DIR, exist_ok=True)
+    while True:
+        pw = getpass.getpass("rclone config password (not shown): ")
+        if pw and pw == getpass.getpass("Again, to confirm: "):
+            break
+        print("They didn't match (or were empty). Try again.")
+    r = subprocess.run(["gpg", "--batch", "--yes", "--trust-model", "always", "--encrypt", "-r", PASSWORD_KEY,
+                        "-o", out], input=pw.encode(), capture_output=True)
+    del pw
+    if r.returncode != 0:
+        print("Couldn't encrypt the password:", r.stderr.decode(errors="replace").strip().splitlines()[-1:])
+        return ""
+    os.chmod(out, 0o600)
+    return f"gpg --quiet --batch --decrypt {out}"
+
+
+def write_config(values):
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(fj.CONFIG_FILE, encoding="utf-8")
+    for (section, key), value in values.items():
+        if not cp.has_section(section):
+            cp.add_section(section)
+        cp.set(section, key, str(value))
+    os.makedirs(os.path.dirname(fj.CONFIG_FILE), exist_ok=True)
+    tmp = fj.CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# FileJump Backup settings. See config.example.ini for what each one does.\n"
+                "# After changing the schedule, run: filejump install-units\n\n")
+        cp.write(f)
+    os.replace(tmp, fj.CONFIG_FILE)
+
+
+def install_default_excludes():
+    if os.path.exists(fj.EXCLUDES_FILE):
+        return
+    os.makedirs(os.path.dirname(fj.EXCLUDES_FILE), exist_ok=True)
+    shutil.copyfile(os.path.join(fj.DATADIR, "excludes.default"), fj.EXCLUDES_FILE)
+    print(f"Wrote the default exclude list to {fj.EXCLUDES_FILE}")
+
+
+def cmd_setup(_):
+    if not sys.stdin.isatty():
+        raise Abort("filejump setup asks questions, so run it in a terminal.")
+    print(f"{fj.APP_NAME} setup. Press Enter to keep the value in [brackets].\n")
+    ver = rclone_version()
+    if ver is None:
+        raise Abort("rclone isn't installed (or isn't on PATH). Install rclone 1.53 or newer first.")
+    if ver < MIN_RCLONE:
+        raise Abort(f"rclone {ver[0]}.{ver[1]} is too old; 1.53 or newer is needed (see rclone.org/install).")
+    conf = rclone_config_path()
+    if not conf or not os.path.exists(conf):
+        raise Abort("rclone has no remotes yet. Run `rclone config` to add your cloud storage, then run setup again.")
+
+    pw_cmd = fj.PASSWORD_COMMAND
+    if rclone_config_encrypted(conf):
+        works = bool(pw_cmd) and subprocess.run(pw_cmd, shell=True, capture_output=True).returncode == 0
+        if works:
+            print("Your rclone config is encrypted; the saved password command works.")
+        else:
+            print("Your rclone config is encrypted with a password. Backups run unattended, so the password\n"
+                  "needs to be stored where they can read it. Setup can keep it GPG-encrypted in\n"
+                  f"{fj.CONFIG_DIR}/rclone-pass.gpg (only readable with a key on this computer).")
+            if yes("Store it like that?"):
+                pw_cmd = setup_password()
+            else:
+                pw_cmd = ask("Command that prints the password instead (e.g. `pass rclone`), or blank", pw_cmd)
+
+    r = rclone_plain("listremotes", env=password_env(pw_cmd), stdin=subprocess.DEVNULL)
+    remotes = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+    if r.returncode != 0 or not remotes:
+        raise Abort("Couldn't list your rclone remotes. Check `rclone listremotes` works, then run setup again.")
+    print("\nYour rclone remotes:")
+    for i, name in enumerate(remotes, 1):
+        print(f"  {i}) {name}")
+    current = fj.REMOTE.split(":", 1)[0] + ":" if fj.REMOTE else remotes[0]
+    pick = ask("Back up to which remote (number or name)", current)
+    remote = remotes[int(pick) - 1] if pick.isdigit() and 0 < int(pick) <= len(remotes) else pick
+    if not remote.endswith(":"):
+        remote += ":"
+
+    host = socket.gethostname().split(".")[0] or "computer"
+    def folder(current_value, default):
+        cur = current_value.split(":", 1)[1] if current_value.startswith(remote) else default
+        return remote + ask(f"  folder on {remote}", cur).strip("/")
+    print(f"\nFolders on {remote} (they're created if they don't exist):")
+    print(" Backup of your files:")
+    dest = folder(fj.REMOTE, f"Backup_{host}")
+    print(" Older versions and deleted files (kept for a while):")
+    archive = folder(fj.ARCHIVE_ROOT, f"Backup_{host}_Versions")
+    print(" Files you make online-only with Free up space:")
+    cloud_only = folder(fj.CLOUD_ONLY, f"Backup_{host}_OnlineOnly")
+
+    print()
+    source = ask("Folder to back up", fj.HOME if fj.CONFIGURED else os.path.expanduser("~"))
+    keep_default = ", ".join(fj.NEVER_DELETE) if fj.CONFIGURED else ", ".join(
+        d for d in ("Pictures", "Documents") if os.path.isdir(os.path.join(os.path.expanduser(source), d)))
+    print("Folders (inside it) where deleting a file should NEVER delete it from the backup,\n"
+          "comma-separated, or blank for none:")
+    never_delete = ask(" ", keep_default)
+    keep_days = ask("Keep older versions and deleted files for how many days", str(fj.KEEP_VERSIONS_DAYS))
+    nightly = ask("Time of the nightly full backup (HH:MM)", fj.NIGHTLY_TIME)
+    quick = ask("Upload changed files every how many minutes (0 = only nightly)", str(fj.QUICK_SYNC_MINUTES))
+    transfers = ask("Files to upload at once", str(fj.TRANSFERS))
+    name_default = fj.CLOUD_NAME if fj.CONFIGURED else remote.rstrip(":").replace("_", " ").title()
+    cloud_name = ask("What should the app call this storage (e.g. in “stored online in …”)", name_default)
+
+    write_config({
+        ("backup", "source"): source, ("backup", "remote"): dest, ("backup", "archive"): archive,
+        ("backup", "cloud_only"): cloud_only, ("backup", "never_delete"): never_delete,
+        ("backup", "keep_versions_days"): keep_days, ("backup", "excludes_file"): fj.EXCLUDES_FILE,
+        ("schedule", "nightly_time"): nightly, ("schedule", "quick_sync_minutes"): quick,
+        ("rclone", "password_command"): pw_cmd, ("rclone", "transfers"): transfers,
+        ("rclone", "checkers"): str(max(int(transfers) * 2, 8)) if transfers.isdigit() else fj.CHECKERS,
+        ("app", "cloud_name"): cloud_name,
+    })
+    fj.load_config()
+    print(f"\nSaved {fj.CONFIG_FILE}")
+    install_default_excludes()
+    print()
+    ok = cmd_check([]) == 0
+    if ok and yes("\nTurn on the nightly backup and the regular syncs now?"):
+        cmd_install_units([])
+    elif not ok:
+        print("\nFix the problems above, then run `filejump setup` (or `filejump check`) again.")
+
+
+def cmd_check(_):
+    """Print a checklist; returns 0 if backups can run."""
+    bad = 0
+
+    def line(ok, text, critical=True):
+        nonlocal bad
+        bad += (not ok) and critical
+        print(("  ✓ " if ok else ("  ✗ " if critical else "  ! ")) + text)
+
+    print(f"Config: {fj.CONFIG_FILE}")
+    problems = fj.config_problems()
+    for p in problems:
+        line(False, p)
+    if not problems:
+        line(True, f"backing up {fj.HOME} to {fj.REMOTE}")
+    ver = rclone_version()
+    line(ver is not None and ver >= MIN_RCLONE,
+         f"rclone {'.'.join(map(str, ver)) if ver else 'not found'} (need 1.53 or newer)")
+    if fj.PASSWORD_COMMAND:
+        r = subprocess.run(fj.PASSWORD_COMMAND, shell=True, capture_output=True)
+        line(r.returncode == 0 and r.stdout.strip() != b"", "the rclone config password command works")
+    elif fj.CONFIGURED and rclone_config_encrypted(rclone_config_path()):
+        line(False, "rclone config is encrypted but no password_command is set (run filejump setup)")
+    if not problems and ver:
+        import re
+        root = re.match(r"^:?[^:/]*:", fj.REMOTE).group(0)  # "name:" or ":backend:"
+        r = rclone_plain("lsf", "--max-depth", "1", root,
+                         env=password_env(fj.PASSWORD_COMMAND), stdin=subprocess.DEVNULL, timeout=120)
+        line(r.returncode == 0, f"can reach {root}" if r.returncode == 0 else
+             f"can't reach {root}: {(r.stderr.strip().splitlines() or ['unknown error'])[-1]}")
+    if not os.path.exists(fj.EXCLUDES_FILE):
+        line(False, f"no exclude list at {fj.EXCLUDES_FILE} (everything gets backed up)", critical=False)
+    units = subprocess.run(["systemctl", "--user", "is-enabled", f"{fj.NIGHTLY_UNIT}.timer"],
+                           capture_output=True, text=True).stdout.strip()
+    line(units == "enabled", "nightly timer is on" if units == "enabled" else
+         "the timers aren't on yet (run: filejump install-units)", critical=False)
+    gui = []
+    if not shutil.which("zenity"):
+        gui.append("zenity (dialogs)")
+    ext = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                       "nautilus-python", "extensions", "filejump_backup.py")
+    if os.path.exists(ext) and subprocess.run([sys.executable, "-c", "import gi; gi.require_version('Nautilus', '4.0')"],
+                                              capture_output=True).returncode != 0 and \
+            subprocess.run([sys.executable, "-c", "import gi; gi.require_version('Nautilus', '3.0')"],
+                           capture_output=True).returncode != 0:
+        gui.append("nautilus-python (badges and right-click menu)")
+    for g in gui:
+        line(False, f"missing {g}", critical=False)
+    return 1 if bad else 0
+
+
+def unit_files():
+    exe = lambda name: '"' + os.path.join(fj.BINDIR, name) + '"'  # noqa: E731
+    files = {
+        f"{fj.NIGHTLY_UNIT}.service": f"""[Unit]
+Description={fj.APP_NAME}: nightly full backup to {fj.CLOUD_NAME}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={exe('filejump-nightly')}
+Nice=10
+IOSchedulingClass=idle
+""",
+        f"{fj.NIGHTLY_UNIT}.timer": f"""[Unit]
+Description={fj.APP_NAME}: nightly backup at {fj.NIGHTLY_TIME} (catches up if the computer was off)
+
+[Timer]
+OnCalendar=*-*-* {fj.NIGHTLY_TIME}:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+""",
+        f"{fj.SYNC_UNIT}.service": f"""[Unit]
+Description={fj.APP_NAME}: upload recently changed files to {fj.CLOUD_NAME}
+
+[Service]
+Type=oneshot
+ExecStart={exe('filejump-sync')}
+Nice=10
+IOSchedulingClass=idle
+""",
+    }
+    if fj.QUICK_SYNC_MINUTES > 0:
+        files[f"{fj.SYNC_UNIT}.timer"] = f"""[Unit]
+Description={fj.APP_NAME}: upload changed files every {fj.QUICK_SYNC_MINUTES} minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={fj.QUICK_SYNC_MINUTES}min
+
+[Install]
+WantedBy=timers.target
+"""
+    return files
+
+
+def cmd_install_units(args):
+    problems = fj.config_problems()
+    if problems:
+        raise Abort("Fix the config first:\n" + "\n".join(problems))
+    unit_dir = os.path.join(os.path.dirname(fj.CONFIG_DIR), "systemd", "user")
+    os.makedirs(unit_dir, exist_ok=True)
+    files = unit_files()
+    for name, text in files.items():
+        with open(os.path.join(unit_dir, name), "w") as f:
+            f.write(text)
+    sync_timer = os.path.join(unit_dir, f"{fj.SYNC_UNIT}.timer")
+    if f"{fj.SYNC_UNIT}.timer" not in files and os.path.exists(sync_timer):
+        subprocess.run(["systemctl", "--user", "disable", "--now", f"{fj.SYNC_UNIT}.timer"], capture_output=True)
+        os.remove(sync_timer)
+    print(f"Wrote the systemd units to {unit_dir}")
+    if "--no-enable" in args:
+        return
+    if subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True).returncode != 0:
+        print("systemd isn't running for your user here, so the timers weren't turned on.")
+        return
+    timers = [n for n in files if n.endswith(".timer")]
+    r = subprocess.run(["systemctl", "--user", "enable", "--now", *timers], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Abort("Couldn't turn on the timers: " + r.stderr.strip())
+    print("Timers on: nightly at " + fj.NIGHTLY_TIME +
+          (f", changed files every {fj.QUICK_SYNC_MINUTES} minutes." if fj.QUICK_SYNC_MINUTES > 0 else "."))
+
+
+def cmd_version(_):
+    print(f"filejump-backup {fj.VERSION}")
+
+
+COMMANDS = {"free": cmd_free, "download": cmd_download, "open": cmd_open, "history": cmd_history,
+            "backup": cmd_backup, "sync-now": cmd_sync_now, "pause": cmd_pause, "resume": cmd_resume,
+            "status": cmd_status, "notify": cmd_notify, "setup": cmd_setup, "check": cmd_check,
+            "install-units": cmd_install_units, "version": cmd_version}
+NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify"}
+NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status"}
+TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status"}
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if not argv or argv[0] not in COMMANDS or (argv[0] in NEEDS_PATHS and len(argv) < 2):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        if argv[0] not in NO_CONFIG_NEEDED:
+            problems = fj.config_problems()
+            if problems:
+                raise Abort(f"{fj.APP_NAME} isn't set up yet:\n" + "\n".join(problems))
+        result = COMMANDS[argv[0]](argv[1:])
+    except (Abort, RuntimeError) as e:
+        if argv[0] in TERMINAL_ONLY:
+            print(str(e), file=sys.stderr)
+        else:
+            ui.error(str(e))
+        return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
+    return result if isinstance(result, int) and argv[0] == "check" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

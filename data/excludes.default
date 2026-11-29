@@ -1,0 +1,32 @@
+# Things FileJump Backup never uploads. One rclone filter pattern per line:
+#   /foo/**   the folder foo at the top of the backed-up folder, and everything in it
+#   foo/**    any folder called foo, anywhere
+#   *.tmp     any file ending in .tmp
+# Lines starting with # are comments. The app's own logs and state are always excluded.
+
+# Caches: rebuilt automatically, often huge
+/.cache/**
+node_modules/**
+__pycache__/**
+
+# Flatpak and Snap apps and their data (reinstall the apps instead)
+/.local/share/flatpak/**
+/.var/app/**
+/snap/**
+
+# Trash
+/.local/share/Trash/**
+
+# Virtual machines and containers: huge files that change constantly
+/VirtualBox VMs/**
+/.local/share/gnome-boxes/**
+/.local/share/containers/**
+/.vagrant.d/**
+
+# Browser caches
+/.mozilla/firefox/*/cache2/**
+/.config/google-chrome/*/Cache/**
+/.config/chromium/*/Cache/**
+
+# Steam games (re-downloadable)
+/.local/share/Steam/steamapps/**

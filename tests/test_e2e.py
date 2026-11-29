@@ -1,0 +1,277 @@
+"""End-to-end test of FileJump Backup against local folders standing in for the cloud remote.
+
+Needs only python3 and rclone; nothing outside a temporary folder is touched. Run: python3 tests/test_e2e.py
+"""
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+T = tempfile.mkdtemp(prefix="filejump-test-")
+for d in ("home/Documents/sub", "home/Pictures", "home/.cache/thing", "remote/laptop", "remote/cloud",
+          "remote/archive", "xdg-config"):
+    os.makedirs(f"{T}/{d}")
+open(f"{T}/excludes.txt", "w").write("/.cache/**\n*.tmp\nnode_modules/**\n")
+open(f"{T}/config.ini", "w").write(f"""
+[backup]
+source = {T}/home
+remote = {T}/remote/laptop
+cloud_only = {T}/remote/cloud
+archive = {T}/remote/archive
+never_delete = Pictures, Documents, NotThere
+excludes_file = {T}/excludes.txt
+[schedule]
+nightly_time = 03:30
+nightly_wait_hours = 0.0005
+[rclone]
+rclone = {shutil.which("rclone")}
+config_file = /dev/null
+transfers = 4
+checkers = 8
+[app]
+cloud_name = TestCloud
+live_progress_port = 0
+[paths]
+state_dir = {T}/home/.local/state/fjb
+log_dir = {T}/home/.local/state/fjb/logs
+lock_file = {T}/lock
+""")
+os.environ["FILEJUMP_BACKUP_CONFIG"] = f"{T}/config.ini"
+os.environ["XDG_CONFIG_HOME"] = f"{T}/xdg-config"
+sys.path.insert(0, f"{REPO}/lib")
+import fjbackup as fj  # noqa: E402
+
+notes = []
+fj.notify = lambda summary, body="", urgency=1, icon="": notes.append(summary)
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+cli = load("filejump_cli", f"{REPO}/bin/filejump")
+quick = load("quick_sync", f"{REPO}/bin/filejump-sync")
+nightly = load("nightly", f"{REPO}/bin/filejump-nightly")
+
+
+class FakeUI:
+    answers, choice, msgs = [], None, []
+    def info(self, m): self.msgs.append(("info", m))
+    def error(self, m): self.msgs.append(("error", m))
+    def question(self, m, ok="OK"): return self.answers.pop(0) if self.answers else True
+    def choose(self, text, cols, rows, ok): self.msgs.append(("choose", rows)); return self.choice
+    def progress(self, t): pass
+    def done(self): pass
+
+
+ui = cli.ui = FakeUI()
+H, R, C, A = fj.HOME, fj.REMOTE, fj.CLOUD_ONLY, fj.ARCHIVE_ROOT
+fails = 0
+
+
+def ok(cond, label):
+    global fails
+    fails += not cond
+    print(("PASS " if cond else "FAIL ") + label)
+
+
+def write(rel, text, root=H):
+    os.makedirs(os.path.dirname(f"{root}/{rel}"), exist_ok=True)
+    open(f"{root}/{rel}", "w").write(text)
+
+
+def read(path):
+    return open(path).read() if os.path.exists(path) else None
+
+
+def manifest():
+    return dict(sqlite3.connect(fj.MANIFEST).execute("select path, size from files"))
+
+
+print("== config ==")
+ok(fj.CONFIGURED and fj.HOME == f"{T}/home" and fj.NEVER_DELETE == ["Pictures", "Documents", "NotThere"], "config loaded")
+ok(fj.config_problems() == [f"remote = '{T}/remote/laptop' must look like REMOTE:folder (an rclone remote and a folder).",
+                            f"cloud_only = '{T}/remote/cloud' must look like REMOTE:folder (an rclone remote and a folder).",
+                            f"archive = '{T}/remote/archive' must look like REMOTE:folder (an rclone remote and a folder)."],
+   "config check flags plain paths (the test uses them on purpose)")
+fj.config_problems = lambda: []  # local folders stand in for the remote below
+ok(fj.Excludes().file_excluded(".local/state/fjb/logs/backup-x.log"), "the app's own state/logs are always excluded")
+assert fj.build_manifest() and manifest() == {}
+
+print("== 15-minute sync ==")
+write("Documents/report.txt", "v1 report")
+write("Documents/sub/deep.txt", "deep")
+write("Pictures/cat.jpg", "JPEGDATA")
+write(".cache/thing/junk", "cache")
+write("Documents/scratch.tmp", "tmp")
+ok(quick.main() == 0, "quick sync exits 0")
+ok(read(f"{R}/Documents/report.txt") == "v1 report" and read(f"{R}/Pictures/cat.jpg") == "JPEGDATA", "new files uploaded")
+ok(not os.path.exists(f"{R}/.cache") and not os.path.exists(f"{R}/Documents/scratch.tmp"), "excluded files not uploaded")
+ok(manifest().get("Documents/report.txt") == 9, "manifest updated -> badge shows synced")
+
+time.sleep(1.1)
+write("Documents/report.txt", "v2 report, longer")
+os.makedirs(f"{T}/elsewhere", exist_ok=True)
+write("old-photo.jpg", "OLDPHOTO", root=f"{T}/elsewhere")
+os.utime(f"{T}/elsewhere/old-photo.jpg", (1e9, 1e9))
+subprocess.run(["cp", "-p", f"{T}/elsewhere/old-photo.jpg", f"{H}/Pictures/old-photo.jpg"], check=True)
+ok(quick.main() == 0 and read(f"{R}/Documents/report.txt") == "v2 report, longer", "edited file re-uploaded")
+today = time.strftime("%Y-%m-%d")
+ok(read(f"{A}/{today}/Documents/report.txt") == "v1 report", "previous version kept in archive")
+ok(read(f"{R}/Pictures/old-photo.jpg") == "OLDPHOTO", "copied photo with a 2001 mtime still uploaded (ctime)")
+
+fj.write_state("paused-until", str(int(time.time()) + 3600))
+write("Documents/while-paused.txt", "p")
+quick.main()
+ok(not os.path.exists(f"{R}/Documents/while-paused.txt"), "paused: nothing uploaded")
+os.remove(fj.PAUSED_FILE)
+quick.main()
+ok(os.path.exists(f"{R}/Documents/while-paused.txt"), "resumed: catches up")
+
+lock = fj.acquire_lock(0)
+write("Documents/while-locked.txt", "l")
+ok(quick.main() == 0 and not os.path.exists(f"{R}/Documents/while-locked.txt"), "skips quietly while another backup holds the lock")
+cli.LOCK_WAIT = 1
+ui.msgs.clear()
+ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 1 and "running" in ui.msgs[-1][1], "menu action reports a running backup")
+os.close(lock)
+
+print("== quick sync when rclone reports errors ==")
+real_with_list = fj.with_list
+def flaky(rels, *args, fail=(), vanish=(), change=()):
+    if args[0] != "copy": return real_with_list(rels, *args)
+    r = real_with_list([x for x in rels if x not in fail], *args)
+    for v in vanish: os.remove(f"{H}/{v}")
+    for c in change: write(c, "changed during upload, much longer now")
+    r.returncode = 1
+    return r
+time.sleep(1.1)
+write("Documents/gone.txt", "temp"); write("Documents/churn.txt", "c1"); write("Documents/fine.txt", "fine")
+fj.with_list = lambda rels, *a: flaky(rels, *a, fail=("Documents/gone.txt", "Documents/churn.txt"),
+                                      vanish=("Documents/gone.txt",), change=("Documents/churn.txt",))
+before = fj.read_time("quick-last-failure")
+ok(quick.main() == 0 and fj.read_time("quick-last-failure") == before, "vanished / changed-mid-upload files are not a failure")
+ok(manifest().get("Documents/fine.txt") == 4 and "Documents/churn.txt" not in manifest(), "manifest only records confirmed uploads")
+fj.with_list = real_with_list
+ok(quick.main() == 0 and read(f"{R}/Documents/churn.txt") == "changed during upload, much longer now", "next run picks up the changed file")
+time.sleep(1.1)
+write("Documents/stuck.txt", "server rejected me")
+fj.with_list = lambda rels, *a: flaky(rels, *a, fail=("Documents/stuck.txt",))
+ok(quick.main() == 1 and fj.read_time("quick-last-failure") > 0, "an untouched file that failed IS reported")
+fj.with_list = real_with_list
+ok(quick.main() == 0 and read(f"{R}/Documents/stuck.txt") == "server rejected me", "and is retried next run")
+
+print("== back up now ==")
+ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 0 and os.path.exists(f"{R}/Documents/while-locked.txt"), "back up now uploads the file")
+
+print("== free up space ==")
+write("Documents/sub/never-synced.txt", "not yet uploaded")
+ui.answers = [False]
+cli.main(["free", f"{H}/Documents/sub"])
+ok(os.path.exists(f"{H}/Documents/sub/deep.txt"), "cancel at the confirm dialog leaves everything")
+ok(cli.main(["free", f"{H}/Documents/sub"]) == 0, "free a folder")
+for name, text in (("deep.txt", "deep"), ("never-synced.txt", "not yet uploaded")):
+    ok(not os.path.exists(f"{H}/Documents/sub/{name}") and fj.is_placeholder(f"{H}/Documents/sub/{name}.cloud"),
+       f"{name}: local copy replaced by placeholder")
+    ok(read(f"{C}/Documents/sub/{name}") == text and not os.path.exists(f"{R}/Documents/sub/{name}"),
+       f"{name}: moved to Cloud_Only (out of the synced area)")
+ok("Documents/sub/deep.txt" not in manifest(), "manifest row removed")
+ok(cli.main(["free", f"{H}/Documents/sub"]) == 0 and any("nothing here to free" in m[1] for m in ui.msgs), "freeing placeholders again is a no-op")
+
+print("== nightly backup ==")
+write("notes/todo.txt", "todo")
+write("Documents/proj/node_modules/lib.js", "js")
+write("Documents/remove-me.txt", "keep me in the backup")
+write("Pictures/remove-me.jpg", "keep me too")
+ok(nightly.main() == 0 and read(f"{R}/notes/todo.txt") == "todo", "nightly uploads new files")
+ok(read(f"{C}/Documents/sub/deep.txt") == "deep", "online-only copy untouched by the nightly backup")
+ok(not os.path.exists(f"{R}/Documents/proj/node_modules"), "excludes apply inside never-delete folders too")
+ok(not os.path.exists(f"{R}/.local/state/fjb"), "the app's own state/logs aren't uploaded")
+ok(fj.read_time("last-success") > 0 and "Nightly backup finished" in notes, "success recorded and notified")
+ok(manifest().get("notes/todo.txt") == 4 and "Documents/sub/deep.txt" not in manifest(), "badge list rebuilt from the remote")
+for f in ("notes/todo.txt", "Documents/remove-me.txt", "Pictures/remove-me.jpg"):
+    os.remove(f"{H}/{f}")
+ok(nightly.main() == 0 and not os.path.exists(f"{R}/notes/todo.txt"), "deleted file removed from the backup")
+ok(read(f"{A}/{time.strftime('%Y-%m-%d')}/notes/todo.txt") == "todo", "...but kept in the archive")
+ok(read(f"{R}/Documents/remove-me.txt") and read(f"{R}/Pictures/remove-me.jpg"), "never-delete folders keep deleted files")
+fj.write_state("paused-until", str(int(time.time()) + 600))
+before = fj.read_time("last-start")
+ok(nightly.main() == 0 and fj.read_time("last-start") == before, "paused: nightly skips")
+os.remove(fj.PAUSED_FILE)
+lock = fj.acquire_lock(0)
+t0 = time.time()
+ok(nightly.main() == 0 and fj.read_time("last-start") == before and time.time() - t0 >= 1, "waits for a running sync, then skips")
+os.close(lock)
+good_manifest = manifest()
+real_remote, fj.REMOTE = fj.REMOTE, "nosuchremote:x"
+ok(nightly.main() != 0 and fj.read_time("last-failure") > 0 and "Backup FAILED" in notes, "failure recorded and notified")
+ok(manifest() == good_manifest, "badge list kept when the remote can't be listed")
+fj.REMOTE = real_remote
+
+print("== download (always keep on this device) ==")
+got = cli.cmd_download([f"{H}/Documents/sub/deep.txt.cloud"])
+ok(got == [f"{H}/Documents/sub/deep.txt"] and read(got[0]) == "deep", "placeholder download restores the file")
+ok(not os.path.exists(f"{H}/Documents/sub/deep.txt.cloud"), "placeholder removed")
+ok(read(f"{R}/Documents/sub/deep.txt") == "deep" and not os.path.exists(f"{C}/Documents/sub/deep.txt"), "moved back into the backup server-side")
+ok(not os.path.exists(f"{R}/Documents/sub/deep.txt.cloud"), "backed-up placeholder copy tidied")
+ok(manifest().get("Documents/sub/deep.txt") == 4, "manifest says synced again")
+os.rename(f"{H}/Documents/sub/never-synced.txt.cloud", f"{H}/Documents/moved.txt.cloud")
+got = cli.cmd_download([f"{H}/Documents"])
+ok(got == [f"{H}/Documents/moved.txt"] and read(got[0]) == "not yet uploaded", "renamed/moved placeholder downloads to its new place")
+ok(read(f"{R}/Documents/moved.txt") == "not yet uploaded" and not os.listdir(f"{C}/Documents/sub"), "and lands under the new name in the backup")
+write("Documents/clash.txt", "short")
+cli.cmd_free([f"{H}/Documents/clash.txt"])
+write("Documents/clash.txt", "a different local file")
+ui.msgs.clear()
+ok(cli.cmd_download([f"{H}/Documents/clash.txt.cloud"]) == [] and read(f"{H}/Documents/clash.txt") == "a different local file"
+   and ui.msgs[-1][0] == "error", "won't overwrite a local file with the same name")
+
+print("== version history ==")
+os.makedirs(f"{A}/2026-01-05/Documents")
+write("2026-01-05/Documents/report.txt", "ancient report", root=A)
+ui.choice = None
+cli.cmd_history([f"{H}/Documents/report.txt"])
+rows = ui.msgs[-1][1]
+ok([r[0] for r in rows] == [today, "2026-01-05"], "lists versions newest first")
+ok(read(f"{H}/Documents/report.txt") == "v2 report, longer", "cancel changes nothing")
+ui.choice = "2026-01-05"
+cli.cmd_history([f"{H}/Documents/report.txt"])
+ok(read(f"{H}/Documents/report.txt") == "ancient report", "restore replaces the local file")
+ok(read(f"{R}/Documents/report.txt") == "ancient report", "backup updated to the restored version")
+saved = [d for d in os.listdir(A) if d.startswith(today) and read(f"{A}/{d}/Documents/report.txt") == "v2 report, longer"]
+ok(len(saved) == 1 and read(f"{A}/{today}/Documents/report.txt") == "v1 report", f"current version saved as {saved}, without overwriting today's v1")
+ok(not os.path.exists(f"{H}/Documents/report.txt.filejump-restore"), "no temp file left")
+ui.msgs.clear()
+cli.cmd_history([f"{H}/Documents/sub/deep.txt"])
+ok(ui.msgs[-1][0] == "info" and "No older versions" in ui.msgs[-1][1], "file with no versions says so")
+
+print("== pause / resume ==")
+cli.start_quick_sync = lambda: notes.append("started")
+cli.cmd_pause(["2"])
+ok(fj.paused_until() and abs(fj.paused_until() - time.time() - 7200) < 5, "pause 2h writes resume time")
+cli.cmd_resume([])
+ok(fj.paused_until() is None and "started" in notes, "resume clears pause and starts a sync")
+
+print("== systemd timers ==")
+cli.cmd_install_units(["--no-enable"])
+unit_dir = f"{T}/xdg-config/systemd/user"
+timer = read(f"{unit_dir}/filejump-nightly.timer") or ""
+ok("OnCalendar=*-*-* 03:30:00" in timer and "Persistent=true" in timer, "nightly timer uses nightly_time")
+ok(os.path.join(fj.BINDIR, "filejump-nightly") in read(f"{unit_dir}/filejump-nightly.service"), "service runs the installed script")
+ok("OnUnitActiveSec=15min" in read(f"{unit_dir}/filejump-sync.timer"), "sync timer every quick_sync_minutes")
+fj.QUICK_SYNC_MINUTES = 0
+cli.cmd_install_units(["--no-enable"])
+ok(not os.path.exists(f"{unit_dir}/filejump-sync.timer"), "quick_sync_minutes = 0 removes the sync timer")
+
+print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}; notifications sent: {notes}")
+shutil.rmtree(T, ignore_errors=True)
+sys.exit(1 if fails else 0)
