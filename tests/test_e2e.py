@@ -47,6 +47,7 @@ log_dir = {T}/home/.local/state/fjb/logs
 lock_file = {T}/lock
 """)
 os.environ["FILEJUMP_BACKUP_CONFIG"] = f"{T}/config.ini"
+os.environ["FILEJUMP_RUNNER"] = "inline"  # queued jobs run in this process, never via the real worker
 os.environ["XDG_CONFIG_HOME"] = f"{T}/xdg-config"
 sys.path.insert(0, f"{REPO}/lib")
 import fjbackup as fj  # noqa: E402
@@ -70,7 +71,7 @@ def load(name, path):
 cli = load("filejump_cli", f"{REPO}/bin/filejump")
 started = []
 cli.start_quick_sync = lambda: started.append(1)  # never touch the real systemd from a test
-cli.QUEUE_WAIT = False  # don't wait for blocked jobs; the test unblocks them itself
+cli.RUNNER = "inline"  # run queued jobs in this process; blocked ones wait until the test unblocks them
 import fjqueue  # noqa: E402
 quick = load("quick_sync", f"{REPO}/bin/filejump-sync")
 nightly = load("nightly", f"{REPO}/bin/filejump-nightly")
@@ -150,9 +151,23 @@ os.remove(fj.PAUSED_FILE)
 quick.main()
 ok(os.path.exists(f"{R}/Documents/while-paused.txt"), "resumed: catches up")
 
-lock = fj.acquire_lock(0)
+def running_blocker():
+    """Pretend a sync is running and still scanning (it claims everything)."""
+    job = fjqueue.add("sync")
+    fjqueue.update(job, state="running", pid=os.getpid())
+    return job
+
+
+def clear_queue():
+    for job in fjqueue.jobs():
+        fjqueue.finish(job, "cancelled")
+
+
+blocker = running_blocker()
 write("Documents/while-locked.txt", "l")
-ok(quick.main() == 0 and not os.path.exists(f"{R}/Documents/while-locked.txt"), "skips quietly while another backup holds the lock")
+ok(quick.main() == 0 and not os.path.exists(f"{R}/Documents/while-locked.txt"), "a sync waits while another one runs")
+ok([(j["kind"], j["state"]) for j in fjqueue.jobs()] == [("sync", "running"), ("sync", "queued")], "...queued behind it")
+clear_queue()
 
 print("== the action queue ==")
 fjqueue.publish_busy({"Documents/while-locked.txt"})  # a sync is uploading this file right now
@@ -177,7 +192,6 @@ ok(not os.path.exists(f"{R}/Documents/night.txt") and fjqueue.label(job) == "Bac
    "during the nightly backup everything waits")
 ok(cli.main(["queue", "cancel", job["id"]]) == 0 and fjqueue.jobs() == [], "a waiting action can be cancelled")
 fjqueue.clear_busy()
-os.close(lock)
 
 print("== quick sync when an upload reports errors ==")
 B = fj.cloud()
@@ -200,9 +214,30 @@ ok(quick.main() == 0 and read(f"{R}/Documents/churn.txt") == "changed during upl
 time.sleep(1.1)
 write("Documents/stuck.txt", "server rejected me")
 B.upload = lambda rels: flaky(rels, fail=("Documents/stuck.txt",))
-ok(quick.main() == 1 and fj.read_time("quick-last-failure") > 0, "an untouched file that failed IS reported")
+failures_before = fj.read_time("quick-last-failure")
+ok(quick.main() == 0 and fj.read_time("quick-last-failure") == failures_before, "an untouched file that failed...")
+retry = [j for j in fjqueue.jobs() if j["kind"] == "retry"]
+ok(len(retry) == 1 and fjqueue.label(retry[0]) == "Retry failed uploads: stuck.txt"
+   and 250 < retry[0]["not_before"] - time.time() <= 300, "...gets a retry job in 5 minutes")
+fjqueue.update(retry[0], not_before=0)  # (5 minutes later)
+cli.main(["run-queue"])
+retry = [j for j in fjqueue.jobs() if j["kind"] == "retry"]
+ok(len(retry) == 1 and (retry[0]["extra"]["attempt"], round((retry[0]["not_before"] - time.time()) / 60)) == (2, 15),
+   "still failing: the next try waits 15 minutes")
 B.upload = real_upload
-ok(quick.main() == 0 and read(f"{R}/Documents/stuck.txt") == "server rejected me", "and is retried next run")
+fjqueue.update(retry[0], not_before=0)
+cli.main(["run-queue"])
+ok(read(f"{R}/Documents/stuck.txt") == "server rejected me" and not fjqueue.jobs()
+   and manifest().get("Documents/stuck.txt") == 18, "the retry uploads it once it works")
+B.upload = lambda rels: flaky(rels, fail=("Documents/stuck2.txt",))
+write("Documents/stuck2.txt", "never works")
+fjqueue.add("retry", [f"{H}/Documents/stuck2.txt"], {"attempt": 5})
+notes.clear()
+cli.main(["run-queue"])
+ok(fj.read_time("quick-last-failure") > failures_before and notes == ["Some files couldn't be backed up"]
+   and not fjqueue.jobs(), "out of retries: reported as a failure")
+B.upload = real_upload
+quick.main()
 
 print("== back up now ==")
 ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 0 and os.path.exists(f"{R}/Documents/while-locked.txt"), "back up now uploads the file")
@@ -241,17 +276,29 @@ ok(read(f"{A}/{time.strftime('%Y-%m-%d')}/notes/todo.txt") == "todo", "...but ke
 ok(read(f"{R}/Documents/remove-me.txt") and read(f"{R}/Pictures/remove-me.jpg"), "never-delete folders keep deleted files")
 fj.write_state("paused-until", str(int(time.time()) + 600))
 before = fj.read_time("last-start")
-ok(nightly.main() == 0 and fj.read_time("last-start") == before, "paused: nightly skips")
+ok(nightly.main() == 0 and fj.read_time("last-start") == before, "paused: the nightly backup waits")
 os.remove(fj.PAUSED_FILE)
-lock = fj.acquire_lock(0)
-t0 = time.time()
-ok(nightly.main() == 0 and fj.read_time("last-start") == before and time.time() - t0 >= 1, "waits for a running sync, then skips")
+time.sleep(1.1)  # (last-start is kept to the second)
+ok(nightly.main() == 0 and fj.read_time("last-start") > before and len(fjqueue.history(50)) and not fjqueue.jobs(),
+   "resumed: it runs (not added twice)")
+ok([j["kind"] for j in fjqueue.history(5)][::-1] == ["mirror", "rebuild-manifest", "refresh-folders", "prune-versions",
+                                                      "tidy-logs"], "nightly steps run in order")
+before = fj.read_time("last-start")
+blocker = running_blocker()  # a sync is running
+ok(nightly.main() == 0 and fj.read_time("last-start") == before, "nightly_wait_hours set: it waits behind a running sync")
+time.sleep(2)  # ...longer than nightly_wait_hours (1.8 s here)
+fjqueue.finish(blocker, "done")
+cli.main(["run-queue"])
+states = {j["kind"]: j["state"] for j in reversed(fjqueue.history(5))}  # newest wins
+ok(fj.read_time("last-start") == before and states["mirror"] == "cancelled" and states["prune-versions"] == "cancelled",
+   "...and gives up after that long (old versions aren't pruned)")
 fj.NIGHTLY_WAIT_HOURS = 0  # 0: as long as it takes
-import threading  # noqa: E402
-threading.Timer(1.5, lambda: os.close(lock)).start()  # the running sync finishes after 1.5 s
-t0 = time.time()
-ok(nightly.main() == 0 and time.time() - t0 >= 1.4 and fj.read_time("last-start") > before,
-   "nightly_wait_hours = 0: waits for the running sync, then backs up instead of skipping")
+blocker = running_blocker()
+nightly.main()
+time.sleep(2)
+fjqueue.finish(blocker, "done")
+cli.main(["run-queue"])
+ok(fj.read_time("last-start") > before, "nightly_wait_hours = 0: waits for the running sync, then backs up instead of skipping")
 fj.NIGHTLY_WAIT_HOURS = 0.0005
 good_manifest = manifest()
 real_remote, fj.REMOTE = fj.REMOTE, "nosuchremote:x"
@@ -334,7 +381,8 @@ os.rename(f"{H}/Videos/holiday/b.mov", f"{H}/one/b.mov")
 open(f"{H}/two/b.mov", "wb").write(os.urandom(BIG))  # same name and size, different file
 uploaded.clear()
 ok(quick.main() == 0 and {"one/b.mov", "two/b.mov"} <= set(uploaded), "ambiguous match (two candidates): uploaded, not moved")
-ok(os.path.exists(f"{R}/Videos/holiday/b.mov"), "...and the old copy wasn't touched")
+ok(not os.path.exists(f"{R}/Videos/holiday/b.mov") and os.path.exists(f"{A}/{time.strftime('%Y-%m-%d')}/Videos/holiday/b.mov"),
+   "...and the old one, deleted here, went to version history (not moved onto either)")
 time.sleep(1.1)
 os.rename(f"{H}/Videos/holiday/small.txt", f"{H}/Videos/small-moved.txt")
 uploaded.clear()
@@ -365,7 +413,7 @@ started.clear()
 cli.start_quick_sync = lambda: started.append(1)
 ui.answers = [True]
 cli.main(["free", *(f"{H}/Album/2025/{n}" for n in ("a.jpg", "b.jpg", "c.jpg"))])
-ok(started, "a right-click action starts a sync so the badges catch up")
+ok(any(j["kind"] == "refresh-folders" for j in fjqueue.history(5)), "a right-click action refreshes the folder badges")
 ok(fjfolders.refresh() and folder("Album/2025") == fjfolders.CLOUD and folder("Album") == fjfolders.SYNCED,
    "folder of freed files shows as online-only; its parent (with notes.txt still here) as backed up")
 ui.answers = [True]
@@ -438,6 +486,29 @@ os.makedirs(f"{H}/Trip")  # a new folder with the same name
 ui.msgs.clear()
 ok(cli.cmd_download([f"{H}/Trip.cloud"]) == [] and fj.is_folder_placeholder(f"{H}/Trip.cloud") and ui.msgs[-1][0] == "error",
    "won't download over an existing folder of the same name")
+
+print("== deletions within 15 minutes ==")
+today = time.strftime("%Y-%m-%d")
+write("Gone/one.txt", "one"); write("Gone/keep.txt", "keep"); write("Pictures/never.jpg", "never")
+write("Album2/a.txt", "a"); write("Album2/b.txt", "b")
+quick.main()
+ok(all(os.path.exists(f"{R}/{p}") for p in ("Gone/one.txt", "Pictures/never.jpg", "Album2/a.txt")), "set up")
+os.remove(f"{H}/Gone/one.txt"); os.remove(f"{H}/Pictures/never.jpg")
+ok(quick.main() == 0 and not os.path.exists(f"{R}/Gone/one.txt") and read(f"{A}/{today}/Gone/one.txt") == "one",
+   "a deleted file leaves the backup within one sync, into today's version history")
+ok("Gone/one.txt" not in manifest() and read(f"{R}/Gone/keep.txt") == "keep", "manifest updated; other files untouched")
+ok(read(f"{R}/Pictures/never.jpg") == "never", "never-delete folders keep deleted files")
+open(fj.EXCLUDES_FILE, "a").write("/Gone/keep.txt\n")
+ok(quick.main() == 0 and read(f"{R}/Gone/keep.txt") == "keep", "excluded files aren't treated as deleted (the nightly check handles them)")
+notes.clear()
+os.rename(f"{H}/Album2", f"{T}/Album2-away")  # e.g. on a drive that's unplugged
+ok(quick.main() == 0 and read(f"{R}/Album2/a.txt") == "a" and read(f"{R}/Album2/b.txt") == "b",
+   "a whole folder that vanished is held for the night...")
+ok(notes == ["Not removing deleted files yet"], "...with one notification")
+quick.main()
+ok(notes == ["Not removing deleted files yet"], "...not repeated every 15 minutes")
+os.rename(f"{T}/Album2-away", f"{H}/Album2")
+ok(quick.main() == 0 and read(f"{R}/Album2/a.txt") == "a", "when it comes back, nothing was lost")
 
 print("== systemd timers ==")
 cli.cmd_install_units(["--no-enable"])

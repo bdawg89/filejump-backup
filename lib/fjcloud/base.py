@@ -103,6 +103,13 @@ class StorageBackend(abc.ABC):
         results = [self.move_one(area, old, area, new) for old, new in pairs]
         return Result(0 if all(r.ok for r in results) else 1, "", "".join(r.stderr for r in results))
 
+    def retire(self, rels):
+        """Move these copies out of BACKUP into today's VERSIONS folder (files deleted on this computer)."""
+        from datetime import datetime
+        day = f"{datetime.now():%F}"
+        results = [self.move_one(Area.BACKUP, rel, Area.VERSIONS, f"{day}/{rel}") for rel in rels]
+        return Result(0 if all(r.ok for r in results) else 1, "", "".join(r.stderr for r in results))
+
     def copy_many(self, area, pairs):
         """Copy files within area: pairs of (old_rel, new_rel)."""
         results = [self.copy_one(area, old, area, new) for old, new in pairs]

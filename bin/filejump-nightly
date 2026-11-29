@@ -1,75 +1,22 @@
 #!/usr/bin/env python3
-"""Nightly full backup (run by filejump-nightly.timer).
+"""Queue the nightly full backup (filejump-nightly.timer runs this). The worker runs its steps in order
+(see lib/fjsync.py): mirror (the full check), then rebuild the badge list and folder badges, and after a
+successful mirror, prune old versions and tidy logs. It waits behind a running sync; with
+nightly_wait_hours > 0 it gives up after that long.
 
-0. move files that were only moved or renamed, in the cloud, instead of uploading them again;
-1. mirror the source into the backup (changed and deleted files move to versions/<date> instead of being
-   lost; deletions in the never_delete folders aren't copied);
-2. list the whole backup into the manifest for the Nautilus badges;
-3. on success, drop versions older than keep_versions_days and old logs; notify either way.
+Without the background worker (e.g. no systemd), it runs the queue right here instead.
 """
 import os
 import sys
-import time
 
 LIBDIR = "@LIBDIR@"
 if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
-import fjfolders  # noqa: E402
-import fjmoves  # noqa: E402
+import fjjobs  # noqa: E402
 import fjqueue  # noqa: E402
-from fjcloud import Area  # noqa: E402
-
-
-def nightly():
-    if fj.paused_until():
-        print("Syncing is paused, skipping.")
-        return 0
-    os.makedirs(fj.STATE_DIR, exist_ok=True)
-    # This works on everything, so queued actions wait for it (after any one that's running finishes).
-    with fjqueue.job_lock():
-        fjqueue.publish_busy(everything=True)
-    try:
-        return run_nightly()
-    finally:
-        fjqueue.clear_busy()
-
-
-def run_nightly():
-    backend = fj.cloud()
-    fj.write_state("last-start", fj.now_iso())
-
-    # Moved or renamed files: move them in the cloud first, so the sync below doesn't upload them again.
-    fjmoves.move_instead_of_upload(
-        backend, [(rel, st.st_size) for rel, st in fj.scan_source() if st.st_size >= fjmoves.MIN_SIZE])
-
-    r = backend.mirror(fj.NEVER_DELETE)
-    if r.stderr.strip():
-        print(r.stderr.strip(), file=sys.stderr)
-    rc = r.returncode
-
-    # What's actually in the cloud, for the badges; the old list is kept if this fails.
-    if not fj.build_manifest():
-        print("Couldn't list the backup; the badges keep the previous list.", file=sys.stderr)
-    fjfolders.refresh()  # folder badges, against the fresh list
-
-    if rc == 0:
-        fj.write_state("last-success", fj.now_iso())
-        pruned = backend.prune(Area.VERSIONS, fj.KEEP_VERSIONS_DAYS)
-        if pruned.stderr.strip():
-            print(pruned.stderr.strip(), file=sys.stderr)
-        cutoff = time.time() - fj.KEEP_LOGS_DAYS * 86400
-        for name in os.listdir(fj.LOG_DIR) if os.path.isdir(fj.LOG_DIR) else []:
-            path = os.path.join(fj.LOG_DIR, name)
-            if name.startswith("backup-") and name.endswith(".log") and os.path.getmtime(path) < cutoff:
-                os.remove(path)
-        fj.notify("Nightly backup finished", urgency=0)
-    else:
-        fj.write_state("last-failure-rc", str(rc))
-        fj.write_state("last-failure", fj.now_iso())
-        fj.notify("Backup FAILED", f"exit {rc}. See {fj.log_path()}", urgency=2, icon="filejump-tray-error")
-    return rc
+import fjsync  # noqa: E402
 
 
 def main():
@@ -77,21 +24,10 @@ def main():
     if problems:
         print("Not set up:", *problems, sep="\n  ", file=sys.stderr)
         return 1
-    # Wait for a running sync to finish, then back up (nightly_wait_hours = 0: as long as it takes).
-    if fj.NIGHTLY_WAIT_HOURS > 0:
-        fd = fj.acquire_lock(fj.NIGHTLY_WAIT_HOURS * 3600)
-    else:
-        fd = fj.acquire_lock(0)
-        if fd is None:
-            print("A sync is running; the nightly backup starts as soon as it finishes.", flush=True)
-            fd = fj.acquire_lock(None)
-    if fd is None:
-        print(f"Another backup has been running for {fj.NIGHTLY_WAIT_HOURS:g} hours, exiting.")
+    mirror = fjsync.queue_nightly()
+    if fjqueue.use_service() and fjqueue.start_worker():
         return 0
-    try:
-        return nightly()
-    finally:
-        os.close(fd)
+    return fjqueue.run_inline(fjjobs.execute).get(mirror["id"]) or 0
 
 
 if __name__ == "__main__":

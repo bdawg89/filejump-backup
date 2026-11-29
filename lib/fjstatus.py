@@ -53,7 +53,10 @@ def when(t):
 
 
 def running_since():
-    """Wall-clock start of whichever backup service is running, or None."""
+    """Wall-clock start of the sync or nightly job running now (or a backup service from before the queue)."""
+    jobs = [j for j in fjqueue.running_jobs() if j["kind"] in ("sync", "mirror", "rebuild-manifest")]
+    if jobs:
+        return min(j.get("started") or time.time() for j in jobs)
     out = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState,InactiveExitTimestampMonotonic",
                           *SERVICES], capture_output=True, text=True).stdout
     starts = []
@@ -142,6 +145,22 @@ def short_folder(folder, limit=38):
     return "…/" + (out if len(out) <= limit else "…" + out[-(limit - 1):])
 
 
+def finished_jobs(limit=5):
+    """Recently finished jobs worth showing: yours, and automatic ones that failed."""
+    import fjjobs
+    out = []
+    for job in fjqueue.history(30):
+        if not fjjobs.get(job.get("kind", "")).user and job.get("state") != "failed":
+            continue
+        t = job.get("finished") or 0
+        word = {"done": "Done", "failed": "Failed", "cancelled": "Cancelled"}.get(job.get("state"), job.get("state"))
+        detail = f"{word} {when(t)}" + (f": {job['message']}" if job.get("message") and job["state"] != "done" else "")
+        out.append({"label": fjqueue.label(job), "detail": detail, "failed": job.get("state") == "failed"})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def to_json(st, recent_limit=5):
     """Everything the applet's popup shows, ready to print."""
     icon, status = st.icon_and_text
@@ -166,11 +185,8 @@ def to_json(st, recent_limit=5):
                   act.speed_text(item["speed"]), act.eta_text(item["eta"])]
         uploading.append({"name": name, "folder": short_folder(folder), "fraction": min(1.0, item["pct"] / 100),
                           "detail": " · ".join(p for p in detail if p)})
-    running = st.running_job["id"] if st.running_job else None
-    queue = [{"id": j["id"], "label": fjqueue.label(j), "running": j["id"] == running,
-              "state": "Running now" if j["id"] == running else
-                       ("Waiting: those files are being backed up right now" if j.get("told") else "Up next")}
-             for j in st.queued]
+    queue = [{"id": j["id"], "label": fjqueue.label(j), "running": j["state"] == "running",
+              "state": fjqueue.state_text(j)} for j in st.queued]
     recent = []
     for r in st.recent[:recent_limit]:
         folder, _, name = r["name"].rpartition("/")
@@ -178,4 +194,5 @@ def to_json(st, recent_limit=5):
                        "detail": r["error"] or f"Synced {when(r['when'])}", "error": bool(r["error"])})
     return {"icon": icon, "status": status, "last": st.last_line, "paused": bool(st.paused),
             "syncing": st.syncing, "progress": progress, "uploading": uploading, "queue": queue, "recent": recent,
-            "log": act.newest_log() or "", "home": fj.HOME, "app": fj.APP_NAME, "screens": screen_heights()}
+            "log": act.newest_log() or "", "home": fj.HOME, "app": fj.APP_NAME, "screens": screen_heights(),
+            "finished": finished_jobs()}

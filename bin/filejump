@@ -15,8 +15,11 @@
   filejump exclude PATH...    stop backing these up
   filejump include PATH...    back these up again
   filejump cosmic-files install|remove   add/remove the right-click actions in COSMIC Files
-  filejump queue [cancel ID]  list (or cancel) actions waiting to run
-  filejump run-queue          run whatever is queued
+  filejump queue              what's queued, running and recently finished
+  filejump cancel ID          cancel a queued job, or stop a running one
+  filejump worker             run the queue in the background (filejump-worker.service)
+  filejump run-queue          run whatever is queued, then stop
+  (add --wait to backup/free/download/open to wait for the queued job and print how it went)
   filejump watch [SECONDS]    print the status as JSON lines (for the COSMIC panel applet)
   filejump panel applet|icon  show the status as the COSMIC panel applet, or a tray icon
   filejump install-units [--no-enable]   (re)write the systemd timers from the config
@@ -40,10 +43,11 @@ if LIBDIR.startswith("@"):  # running from a source checkout
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
 import fjcloud  # noqa: E402
+import fjjobs  # noqa: E402
 import fjqueue  # noqa: E402
+import fjsync  # noqa: E402
 from fjcloud import Area, PasswordProtected  # noqa: E402
 
-QUEUE_WAIT = True  # keep running the queue until waiting jobs can run (tests turn this off)
 
 
 class UI:
@@ -319,6 +323,7 @@ def job_download(paths):
         tidy.append(ph_rel)
     if tidy:  # tidy the placeholder copies the backup picked up
         backend.delete(Area.BACKUP, tidy)
+        fj.manifest_update(delete=tidy)
     ui.done()
 
     failed = len(entries) - len(got)
@@ -409,8 +414,17 @@ def job_restore(path, version_dir, version_size):
 
 # ---------- sync control ----------
 
+def queue_folder_refresh():
+    fjqueue.add("refresh-folders")
+    if use_service():
+        start_worker()
+
+
 def start_quick_sync():
-    subprocess.run(["systemctl", "--user", "start", "--no-block", f"{fj.SYNC_UNIT}.service"])
+    """Queue a sync now (it also refreshes the folder badges)."""
+    fjsync.queue_sync()
+    if use_service():
+        start_worker()
 
 
 # ---------- the queue ----------
@@ -432,45 +446,118 @@ def cmd_open(paths):
     return enqueue("open", paths[:1])
 
 
-def execute(job):
-    """Do one queued job; returns what the action returns. Problems are shown, not raised."""
+def run_action(job):
+    """Do one queued action job. Returns (outcome, message, value); problems are shown and reported."""
+    import fjjobs
     paths, extra = job["paths"], job.get("extra") or {}
     actions = {"backup": lambda: job_backup(paths), "free": lambda: job_free(paths),
                "download": lambda: job_download(paths), "open": lambda: job_open(paths),
                "restore": lambda: job_restore(paths[0], extra["version"], int(extra["size"]))}
-    action = actions.get(job.get("command"))
+    action = actions.get(job.get("kind") or job.get("command"))
     if action is None:
-        ui.error(f"Unknown queued action {job.get('command')!r}; it was skipped.")
-        return None
+        return "failed", f"Unknown job kind {job.get('kind')!r}", None
     try:
-        return action()
+        return "done", "", action()
     except (Abort, RuntimeError) as e:
-        ui.error(str(e))
+        if fjjobs.get(job["kind"]).user:
+            ui.error(str(e))
+        return "failed", str(e), None
     finally:
         ui.done()
 
 
-def tell_waiting(job):
-    fj.notify("Waiting to run", f"{fjqueue.label(job)}: these files are being backed up right now. It starts "
-                                "as soon as that's done. (Activity window: see or cancel it.)", urgency=0)
+fjjobs.ACTION_EXECUTOR = run_action
+
+
+def tell_waiting(job, reason):
+    import fjjobs
+    if not fjjobs.get(job["kind"]).user:
+        return
+    if reason == "paused":
+        fj.notify("Waiting to run", f"{fjqueue.label(job)}: syncing is paused. It runs when you resume.", urgency=0)
+    elif reason == "busy":
+        fj.notify("Waiting to run", f"{fjqueue.label(job)}: these files are being backed up right now. It starts "
+                                    "as soon as that's done. (Activity window: see or cancel it.)", urgency=0)
+
+
+def tell_finished(job):
+    import fjjobs
+    if job.get("state") == "failed" and fjjobs.get(job["kind"]).user:
+        fj.notify(f"Couldn't finish: {fjqueue.label(job)}", job.get("message", ""), urgency=2,
+                  icon="filejump-tray-error")
+
+
+RUNNER = "auto"  # "auto": the background worker service when it's installed; "inline": in this process (tests)
+UNIT_DIR = os.path.join(os.path.dirname(fj.CONFIG_DIR), "systemd", "user")
+
+
+def use_service():
+    return RUNNER != "inline" and fjqueue.use_service()
+
+
+def start_worker():
+    return fjqueue.start_worker()
+
+
+def worker_command(job):
+    return [os.path.join(fj.BINDIR, "filejump"), "run-job", job["id"]]
 
 
 def enqueue(command, paths, extra=None):
-    """Queue an action and run the queue here unless another process already is.
+    """Queue an action. With the background worker it runs there; otherwise right here.
     Returns the action's result if it ran in this process."""
     job = fjqueue.add(command, paths, extra)
-    results = {}
-
-    def run_one(j):
-        results[j["id"]] = execute(j)
-
-    fjqueue.run(run_one, wait=QUEUE_WAIT, on_wait=tell_waiting)  # None: another process runs the queue
+    if use_service() and start_worker():
+        if fj.paused_until():
+            tell_waiting(job, "paused")
+            fjqueue.update(job, told=True)
+        if WAIT:
+            return wait_for(job)
+        return None
+    results = fjqueue.run_inline(fjjobs.execute, on_wait=tell_waiting, on_finish=tell_finished)
     return results.get(job["id"])
 
 
+WAIT = False  # --wait: in a terminal, wait for the queued job and print how it went
+
+
+def wait_for(job):
+    while fjqueue.get(job["id"]):
+        time.sleep(1)
+    done = next((j for j in fjqueue.history(50) if j["id"] == job["id"]), None)
+    if done:
+        print(f"{fjqueue.label(done)}: {done['state']}" + (f" ({done['message']})" if done.get("message") else ""))
+    return None
+
+
+def cmd_run_job(args):
+    """Run one queued job (the worker starts this for each job)."""
+    job = fjqueue.get(args[0]) if args else None
+    if not job:
+        raise Abort("No such job.")
+    outcome, message, _ = fjjobs.execute(job)
+    fjqueue.update(job, outcome=outcome, message=message)
+    return 0 if outcome == "done" else 1
+
+
+def cmd_worker(_):
+    """The background worker: runs the queue for as long as it's running (filejump-worker.service)."""
+    if not fjqueue.Worker(worker_command, on_wait=tell_waiting, on_finish=tell_finished).run(forever=True):
+        print("Another worker is already running the queue.", file=sys.stderr)
+
+
 def cmd_run_queue(_):
-    """Run whatever is queued (the panel icon starts this for jobs left over, e.g. after a log-out)."""
-    fjqueue.run(execute, wait=True, on_wait=tell_waiting)
+    """Run whatever is queued, then stop (used where there's no background worker)."""
+    if RUNNER == "inline" or not use_service():
+        fjqueue.run_inline(fjjobs.execute, on_wait=tell_waiting, on_finish=tell_finished)
+    else:
+        fjqueue.Worker(worker_command, on_wait=tell_waiting, on_finish=tell_finished).run(forever=False)
+
+
+def cmd_cancel(args):
+    if not args:
+        raise Abort("Use: filejump cancel JOB-ID (see filejump queue)")
+    print({"cancelled": "Cancelled.", "stopping": "Stopping it…"}.get(fjqueue.cancel(args[0]), "No such job."))
 
 
 def cmd_watch(args):
@@ -483,7 +570,7 @@ def cmd_watch(args):
     interval = float(args[0]) if args and args[0].replace(".", "", 1).isdigit() else 2.0
     while True:
         st = fjstatus.Status()
-        if st.queued and not st.running_job and not fjqueue.runner_alive():
+        if st.queued and not fjqueue.runner_alive() and not (use_service() and start_worker()):
             subprocess.Popen([os.path.join(fj.BINDIR, "filejump"), "run-queue"], start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -496,24 +583,24 @@ def cmd_watch(args):
 
 def cmd_queue(args):
     if args[:1] == ["cancel"] and len(args) == 2:
-        print("Cancelled." if fjqueue.cancel(args[1]) else "Not cancelled: it's running, or already done.")
-        return
-    running = fjqueue.running_job()
+        return cmd_cancel(args[1:])
     queued = fjqueue.jobs()
     if not queued:
         print("Nothing queued.")
     for job in queued:
-        state = "running" if running and running["id"] == job["id"] else "waiting"
+        state = job["state"] if job["state"] == "running" else fjqueue.waiting_reason(job)
         print(f"{job['id']}  {state:8} {fjqueue.label(job)}")
+    for job in fjqueue.history(5):
+        print(f"{job['id']}  {job['state']:8} {fjqueue.label(job)}" + (f" — {job['message']}" if job.get("message") else ""))
 
 
 def refresh_badges(func):
-    """After an action that changes what's backed up, run a sync now so the folder badges catch up."""
+    """After an action that changes what's backed up, refresh the folder badges (a small queued job)."""
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
         finally:
-            start_quick_sync()
+            queue_folder_refresh()
     wrapper.__name__, wrapper.__doc__ = func.__name__, func.__doc__
     return wrapper
 
@@ -819,6 +906,19 @@ Nice=10
 IOSchedulingClass=idle
 """,
     }
+    files["filejump-worker.service"] = f"""[Unit]
+Description={fj.APP_NAME}: runs the queue of backup jobs
+
+[Service]
+Type=simple
+ExecStart={exe('filejump')} worker
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target
+"""
     if fj.QUICK_SYNC_MINUTES > 0:
         files[f"{fj.SYNC_UNIT}.timer"] = f"""[Unit]
 Description={fj.APP_NAME}: upload changed files every {fj.QUICK_SYNC_MINUTES} minutes
@@ -854,7 +954,8 @@ def cmd_install_units(args):
         print("systemd isn't running for your user here, so the timers weren't turned on.")
         return
     timers = [n for n in files if n.endswith(".timer")]
-    r = subprocess.run(["systemctl", "--user", "enable", "--now", *timers], capture_output=True, text=True)
+    r = subprocess.run(["systemctl", "--user", "enable", "--now", *timers, "filejump-worker.service"],
+                       capture_output=True, text=True)
     if r.returncode != 0:
         raise Abort("Couldn't turn on the timers: " + r.stderr.strip())
     print("Timers on: nightly at " + fj.NIGHTLY_TIME +
@@ -924,13 +1025,19 @@ COMMANDS = {"free": cmd_free, "download": cmd_download, "open": cmd_open, "histo
             "status": cmd_status, "notify": cmd_notify, "setup": cmd_setup, "check": cmd_check,
             "install-units": cmd_install_units, "version": cmd_version, "exclude": cmd_exclude,
             "include": cmd_include, "cosmic-files": cmd_cosmic_files, "queue": cmd_queue,
-            "run-queue": cmd_run_queue, "watch": cmd_watch, "panel": cmd_panel}
+            "run-queue": cmd_run_queue, "watch": cmd_watch, "panel": cmd_panel, "run-job": cmd_run_job,
+            "worker": cmd_worker, "cancel": cmd_cancel}
 NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify", "exclude", "include"}
 NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status", "cosmic-files", "watch"}
-TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status", "cosmic-files", "queue", "watch", "panel"}
+TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status", "cosmic-files", "queue", "watch", "panel",
+                 "worker", "cancel"}
 
 
 def main(argv):
+    global WAIT
+    if "--wait" in argv:
+        argv = [a for a in argv if a != "--wait"]
+        WAIT = True
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
         return 0
@@ -952,7 +1059,7 @@ def main(argv):
     except KeyboardInterrupt:
         print()
         return 130
-    return result if isinstance(result, int) and argv[0] == "check" else 0
+    return result if isinstance(result, int) and argv[0] in ("check", "run-job") else 0
 
 
 if __name__ == "__main__":

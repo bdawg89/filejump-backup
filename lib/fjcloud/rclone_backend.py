@@ -166,6 +166,10 @@ class RcloneBackend(StorageBackend, PasswordProtected):
     def copy_one(self, src, src_rel, dst, dst_rel):
         return self.run("copyto", self._at(src, src_rel), self._at(dst, dst_rel))
 
+    def retire(self, rels):
+        return self.run_with_list(rels, "move", self.s.REMOTE, self.versions_today(), "--no-traverse",
+                                  *self.transfer_flags())
+
     def move_many(self, area, pairs):
         return self._many("move", area, pairs)
 

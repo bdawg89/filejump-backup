@@ -162,21 +162,39 @@ make sense (for example, no remote) are refused, and your config is left as it w
 
 Do this again after changing the password in rclone.
 
-### The action queue
+### The queue
 
-**Back up now**, **Free up space**, **Always keep on this device** / double-click, and **Restore**
-(from Version history) go into a queue and run one at a time, oldest first. Questions such as
-"Free up 2 GB?" or which version to restore are asked when you click, so nothing interrupts you later.
+Everything the backup does is a **job** in one queue, run by a small background service
+(`filejump-worker.service`):
+- **Right-click actions:** Back up now, Free up space, Always keep on this device / double-click, and
+  Restore.
+- **The 15-minute sync.**
+- **The nightly steps:** the full check, then refreshing the badge list and folder badges, removing
+  old versions and tidying logs.
 
-- **An action runs straight away** unless the sync running at that moment is working on one of its
-  files. Then it waits until that sync is done, and you get one notification saying so. Actions on
-  other files carry on alongside the upload.
-- **The nightly backup works on everything**, so actions wait for it.
-- **Where to see it:** the Activity window lists **Queued actions**, what's running now and what's
-  waiting, with **Cancel** for waiting ones. In a terminal: `filejump queue` (and `filejump queue
-  cancel ID`).
-- **After a log-out or restart:** queued actions are kept, and the panel icon starts them again.
-- **Don't back up** / **Back up again** only edit the exclude list, so they never wait.
+The timers only add jobs.
+
+- **Questions come first.** "Free up 2 GB?" or which version to restore is asked when you click, so
+  nothing interrupts you later.
+- **Jobs run side by side when they don't touch the same files,** up to 3 at once:
+  - a right-click action on other files runs straight away, even during a long upload;
+  - an action on files a sync is working on waits for it, with one notification;
+  - the nightly full check touches everything, so other jobs wait for it.
+- **Order is kept:** a later job on the same files never overtakes an earlier one, and the nightly
+  steps run one after another (old versions are only removed after a successful full check).
+- **Pause syncing pauses the whole queue.** Nothing new starts until you resume, though folder badges
+  still update.
+- **Where to see it:** the Activity window and the COSMIC applet list what's running and waiting. Use
+  **Stop** on a running job (it stops rclone mid-transfer) and **Cancel** on a waiting one. In a terminal:
+  - `filejump queue` shows what's queued, running and recently finished;
+  - `filejump cancel ID` cancels or stops a job;
+  - add `--wait` to `filejump backup/free/download` to wait and print how it went.
+- **Problems** come as a notification. The Activity window and applet list **Recently finished** jobs:
+  yours, and any automatic job that failed.
+- **Failed uploads are retried** after 5, 15 and 60 minutes. Only if they still fail does the icon show
+  an error.
+- **After a crash or restart,** a job that was interrupted runs again. Every job is safe to repeat.
+- **Don't back up / Back up again** only edit the exclude list, so they don't queue.
 
 ### Activity window
 
@@ -249,7 +267,7 @@ first, so a restore can be undone.
 
 | When | What happens |
 |---|---|
-| **Every 15 minutes** (`quick_sync_minutes`) | Files **created or changed** since the last run are uploaded |
+| **Every 15 minutes** (`quick_sync_minutes`) | Files **created or changed** since the last run are uploaded; moved files are moved in the cloud; **deleted** files go to version history |
 | **Nightly at 02:00** (`nightly_time`) | Full sync: uploads changes, and moves files you deleted out of the backup into the version history. Then lists the backup for the badges and drops versions older than `keep_versions_days`. If the computer was off, it runs at the next start-up. |
 | **Back up now** | Right away |
 
@@ -475,11 +493,13 @@ never runs rclone itself.
   2. `rclone copy` for the never-delete folders.
   3. Streams `rclone lsf -R` into `manifest.sqlite`.
   4. Deletes archive versions older than `keep_versions_days`.
-- **Locking and the queue:**
-  - The syncs take a `flock` lock, so they never overlap each other.
-  - Right-click actions are jobs in `STATE_DIR/queue`, run one at a time.
-  - A sync, while no job is running, publishes the files it's working on (`busy.json`). A job waits only
-    if it touches those; the nightly backup publishes "everything".
+- **The queue** (`lib/fjqueue.py` scheduler, `lib/fjjobs.py` kinds, `lib/fjsync.py` automatic jobs):
+  - Jobs are JSON files in `STATE_DIR/queue`; finished ones go to `queue/history`.
+  - Each job **claims** what it touches: paths, a cloud area (e.g. versions) or "everything". The worker
+    starts jobs, each as its own process (`filejump run-job ID`), whenever their claims don't conflict
+    with running or earlier waiting jobs.
+  - A sync claims everything while it scans, then only the files it moves, deletes and uploads.
+  - The nightly group links its steps with `after` / `after_ok`.
 - **Free up space:**
   1. Uploads anything missing.
   2. Moves files server-side from `remote` to `cloud_only` and checks their sizes there.
@@ -546,9 +566,13 @@ those too. **Your cloud backup is never touched.**
 
 ## Limitations
 
-- **Deletes** reach the backup at the nightly run.
+- **Deletes** reach the backup within 15 minutes (to version history). Two exceptions wait for the
+  nightly check, so a briefly missing folder (an unplugged drive, a folder being moved) isn't treated
+  as deleted:
+  - more than 500 deletions at once;
+  - every file of a top-level folder that has disappeared.
 - **Moves and renames:** files of 1 MB or more are moved in the cloud within a sync. Smaller ones are
-  uploaded again at the new path, and the old copy is removed at the nightly run.
+  uploaded again at the new path, and the old copy goes to version history.
 - **Not instant:** it checks every few minutes rather than watching every folder, because large home
   folders exceed Linux's file-watch limit.
 - **Remotes without modification times or hashes** (e.g. some WebDAV services) can't notice an edit

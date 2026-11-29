@@ -7,6 +7,7 @@ trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" XDG_DATA_HOME="$T/home/.local/share" \
        XDG_STATE_HOME="$T/home/.local/state" XDG_RUNTIME_DIR="$T/run"
 unset WAYLAND_DISPLAY DISPLAY FILEJUMP_BACKUP_CONFIG
+export FILEJUMP_RUNNER=inline  # the installed programs run queued jobs themselves (no worker in a test)
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$T/stubs"
 # Never talk to the real systemd user manager (or the real panel icon) from a test.
 printf '#!/bin/sh\necho "systemctl $*" >> "%s/systemctl.log"\n[ "$2" = is-enabled ] && echo disabled\nexit 0\n' "$T" > "$T/stubs/systemctl"
@@ -57,6 +58,7 @@ cp "$HOME/.local/share/filejump-backup/excludes.default" "$XDG_CONFIG_HOME/filej
 "$REPO/install.sh" --yes --no-enable $GUI_FLAG > "$T/out2" 2>&1 </dev/null
 ok 'grep -q "OnCalendar=\*-\*-\* 04:15:00" "$XDG_CONFIG_HOME/systemd/user/filejump-nightly.timer"' "reinstall writes timers from the config"
 ok 'grep -q "OnUnitActiveSec=30min" "$XDG_CONFIG_HOME/systemd/user/filejump-sync.timer"' "sync interval from the config"
+ok 'grep -q "ExecStart=\"$HOME/.local/bin/filejump\" worker" "$XDG_CONFIG_HOME/systemd/user/filejump-worker.service"' "the queue's worker service is written"
 ok 'grep -q "ExecStart=\"$HOME/.local/bin/filejump-nightly\"" "$XDG_CONFIG_HOME/systemd/user/filejump-nightly.service"' "service runs the installed program"
 
 echo "== a real backup with the installed programs =="

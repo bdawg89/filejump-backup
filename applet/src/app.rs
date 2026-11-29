@@ -40,6 +40,13 @@ pub struct Job {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct Finished {
+    label: String,
+    detail: String,
+    failed: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Recent {
     name: String,
     folder: String,
@@ -59,6 +66,8 @@ pub struct Status {
     recent: Vec<Recent>,
     log: String,
     home: String,
+    #[serde(default)]
+    finished: Vec<Finished>,
     /// Height of each screen in logical pixels, by output name.
     #[serde(default)]
     screens: std::collections::HashMap<String, f32>,
@@ -225,7 +234,7 @@ impl Applet {
 
         // Queued right-click actions, with Cancel on the waiting ones.
         if !st.queue.is_empty() {
-            col = col.push(Self::heading("Queued actions"));
+            col = col.push(Self::heading("Queue"));
             for job in &st.queue {
                 let mut row = widget::Row::new().spacing(8).align_y(Alignment::Center).push(
                     widget::Column::new()
@@ -234,13 +243,26 @@ impl Applet {
                         .push(widget::text::body(job.label.as_str()))
                         .push(widget::text::caption(job.state.as_str())),
                 );
-                if !job.running {
-                    row = row.push(
-                        widget::button::standard("Cancel")
-                            .on_press(Message::Run(vec!["queue".into(), "cancel".into(), job.id.clone()])),
-                    );
-                }
+                row = row.push(
+                    widget::button::standard(if job.running { "Stop" } else { "Cancel" })
+                        .on_press(Message::Run(vec!["cancel".into(), job.id.clone()])),
+                );
                 col = col.push(row);
+            }
+        }
+
+        // Recently finished jobs (yours, and automatic ones that failed).
+        if !st.finished.is_empty() {
+            col = col.push(Self::heading("Recently finished"));
+            for f in &st.finished {
+                let detail = if f.failed {
+                    widget::text::caption(format!("⚠ {}", f.detail))
+                } else {
+                    widget::text::caption(f.detail.as_str())
+                };
+                col = col.push(
+                    widget::Column::new().spacing(2).push(widget::text::body(f.label.as_str())).push(detail),
+                );
             }
         }
 

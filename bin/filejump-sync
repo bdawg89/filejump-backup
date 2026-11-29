@@ -1,46 +1,20 @@
 #!/usr/bin/env python3
-"""Upload files created or changed since the last sync (run every few minutes by filejump-sync.timer).
+"""Queue the 15-minute sync (filejump-sync.timer runs this). The worker runs it (see lib/fjsync.py):
+moves, deletions to version history, and uploads of what changed since the last sync.
 
-Files that were only moved or renamed are moved in the cloud instead (see fjmoves). The nightly full
-backup (filejump-nightly) handles deletes.
+Without the background worker (e.g. no systemd), it runs the queue right here instead.
 """
 import os
 import sys
-import time
 
 LIBDIR = "@LIBDIR@"
 if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
-import fjfolders  # noqa: E402
-import fjmoves  # noqa: E402
+import fjjobs  # noqa: E402
 import fjqueue  # noqa: E402
-from fjcloud import Area  # noqa: E402
-
-MARGIN = 120  # seconds of overlap so files written during the previous run aren't missed
-
-
-def verify(files, started):
-    """After rclone reports errors, see what really failed.
-
-    Files that vanished or changed during the run (browser and app state churns constantly) are not
-    failures: the next run starts from `started` and picks up whatever they are now.
-    Returns ({rel: size} that did upload, whether any untouched file failed).
-    """
-    remote = fj.cloud().sizes(Area.BACKUP, list(files))
-    uploaded, missed = {}, False
-    for rel, size in files.items():
-        if remote.get(rel) == size:
-            uploaded[rel] = size
-            continue
-        try:
-            st = os.lstat(os.path.join(fj.HOME, rel))
-        except OSError:
-            continue  # deleted locally before it could be uploaded
-        if max(st.st_mtime, st.st_ctime) < started:
-            missed = True
-    return uploaded, missed
+import fjsync  # noqa: E402
 
 
 def main():
@@ -48,67 +22,10 @@ def main():
     if problems:
         print("Not set up:", *problems, sep="\n  ", file=sys.stderr)
         return 1
-    if fj.paused_until():
-        fjfolders.refresh()  # nothing uploads, but the folder badges still follow what you do
+    job = fjsync.queue_sync()
+    if fjqueue.use_service() and fjqueue.start_worker():
         return 0
-    fd = fj.acquire_lock(0)
-    if fd is None:  # the nightly sync (or a menu action) is running
-        return 0
-    try:
-        return sync()
-    finally:
-        os.close(fd)
-
-
-def sync():
-    # Scan and say what we'll work on while no queued action is running; actions on other files then run
-    # alongside the upload, and actions on these files wait for it (see fjqueue).
-    with fjqueue.job_lock():
-        started, files, moves, folders = scan()
-        fjqueue.publish_busy(set(files) | {rel for old, new, _ in moves for rel in (old, new)})
-    try:
-        return upload(started, files, moves, folders)
-    finally:
-        fjqueue.clear_busy()
-
-
-def scan():
-    started = time.time()
-    since = fj.read_time("quick-since") or fj.read_time("last-start") or started - 86400
-    files, big = {}, []
-    folders = fjfolders.Tally()
-    for rel, st in fj.scan_source():
-        if folders.usable:
-            folders.add(rel, st.st_size)
-        # ctime too: copies that keep an old mtime (camera imports, cp -p, unzip) still count.
-        if max(st.st_mtime, st.st_ctime) >= since - MARGIN:
-            files[rel] = st.st_size
-        if st.st_size >= fjmoves.MIN_SIZE:
-            big.append((rel, st.st_size))
-    moves = fjmoves.find_moves(big) if fj.DETECT_MOVES else []
-    return started, files, moves, folders
-
-
-def upload(started, files, moves, folders):
-    for rel in fjmoves.apply_moves(fj.cloud(), moves):
-        files.pop(rel, None)  # moved in the cloud: nothing to upload
-    if files:
-        r = fj.cloud().upload(list(files))
-        if r.returncode != 0:
-            try:
-                files, missed = verify(files, started)
-            except RuntimeError:  # remote unreachable, so nothing can be confirmed
-                files, missed = {}, True
-            if missed:
-                fj.manifest_update(upsert=files.items())
-                folders.save()
-                fj.write_state("quick-last-failure", fj.now_iso())
-                return r.returncode
-        fj.manifest_update(upsert=files.items())
-    folders.save()
-    fj.write_state("quick-since", fj.datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"))
-    fj.write_state("quick-last-success", fj.now_iso())
-    return 0
+    return fjqueue.run_inline(fjjobs.execute).get(job["id"]) or 0
 
 
 if __name__ == "__main__":

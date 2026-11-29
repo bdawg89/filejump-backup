@@ -57,8 +57,8 @@ if fjcosmic.remove_applet():
     print("  Removed the applet from the COSMIC panel.")
 EOF
 echo "Turning off the timers…"
-systemctl --user disable --now filejump-nightly.timer filejump-sync.timer >/dev/null 2>&1 || true
-rm -f "$UNIT_DIR"/filejump-{nightly,sync}.{service,timer}
+systemctl --user disable --now filejump-nightly.timer filejump-sync.timer filejump-worker.service >/dev/null 2>&1 || true
+rm -f "$UNIT_DIR"/filejump-{nightly,sync}.{service,timer} "$UNIT_DIR/filejump-worker.service"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 
 echo "Stopping the panel icon…"

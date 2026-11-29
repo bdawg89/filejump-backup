@@ -102,10 +102,15 @@ class ActivityWindow(Gtk.Window):
         now_scroll.add(self.now_list)
         outer.pack_start(now_scroll, False, False, 0)
 
-        self.queue_heading = self._heading("Queued actions")
+        self.queue_heading = self._heading("Queue")
         outer.pack_start(self.queue_heading, False, False, 6)
         self.queue_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         outer.pack_start(self.queue_list, False, False, 0)
+        self.finished_heading = self._heading("Recently finished")
+        outer.pack_start(self.finished_heading, False, False, 6)
+        self.finished_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        outer.pack_start(self.finished_list, False, False, 0)
+        self.finished_key = None
 
         outer.pack_start(self._heading("Recently synced"), False, False, 6)
         self.recent_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, activate_on_single_click=True)
@@ -248,8 +253,7 @@ class ActivityWindow(Gtk.Window):
             info.set_text(" · ".join(p for p in parts if p))
 
     def _update_queue(self, st):
-        running = st.running_job["id"] if st.running_job else None
-        key = tuple((j["id"], j["id"] == running) for j in st.queued)
+        key = tuple((j["id"], j["state"], fjqueue.state_text(j)) for j in st.queued)
         if key == self.queue_key:
             return
         self.queue_key = key
@@ -260,20 +264,36 @@ class ActivityWindow(Gtk.Window):
             text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             text.pack_start(Gtk.Label(label=fjqueue.label(job), xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE),
                             False, False, 0)
-            if job["id"] == running:
-                state = "Running now"
-            else:
-                state = "Waiting: those files are being backed up right now" if job.get("told") else "Up next"
-            text.pack_start(self._small_label(state, wrap=False), False, False, 0)
+            text.pack_start(self._small_label(fjqueue.state_text(job), wrap=False), False, False, 0)
             row.pack_start(text, True, True, 0)
-            if job["id"] != running:
-                cancel = Gtk.Button(label="Cancel")
-                cancel.connect("clicked", lambda _b, j=job["id"]: (fjqueue.cancel(j), self.update(Status())))
-                row.pack_end(cancel, False, False, 0)
+            cancel = Gtk.Button(label="Stop" if job["state"] == "running" else "Cancel")
+            cancel.connect("clicked", lambda _b, j=job["id"]: (fjqueue.cancel(j), self.update(Status())))
+            row.pack_end(cancel, False, False, 0)
             self.queue_list.add(row)
         self.queue_list.show_all()
         self.queue_heading.set_visible(bool(st.queued))
         self.queue_list.set_visible(bool(st.queued))
+        self._update_finished()
+
+    def _update_finished(self):
+        import fjstatus
+        done = fjstatus.finished_jobs()
+        key = tuple((d["label"], d["detail"]) for d in done)
+        if key != self.finished_key:
+            self.finished_key = key
+            for child in self.finished_list.get_children():
+                self.finished_list.remove(child)
+            for d in done:
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin=6)
+                box.pack_start(Gtk.Label(label=d["label"], xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE), False, False, 0)
+                status = self._small_label(d["detail"])
+                if d["failed"]:
+                    status.set_markup(f"<span foreground='#c0392b'>{GLib.markup_escape_text(d['detail'])}</span>")
+                box.pack_start(status, False, False, 0)
+                self.finished_list.add(box)
+            self.finished_list.show_all()
+        self.finished_heading.set_visible(bool(done))
+        self.finished_list.set_visible(bool(done))
 
     def _update_recent(self, recent):
         key = tuple((r["name"], r["when"], r["error"]) for r in recent)
