@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Nightly full backup (run by filejump-nightly.timer).
 
-1. sync the source to the remote: changed and deleted files move to archive/<date> instead of being lost;
-2. copy (never delete) the never_delete folders;
-3. list the whole backup into the manifest for the Nautilus badges;
-4. on success, drop archived versions older than keep_versions_days and old logs; notify either way.
+1. mirror the source into the backup (changed and deleted files move to versions/<date> instead of being
+   lost; deletions in the never_delete folders aren't copied);
+2. list the whole backup into the manifest for the Nautilus badges;
+3. on success, drop versions older than keep_versions_days and old logs; notify either way.
 """
 import os
-import subprocess
 import sys
-import tempfile
 import time
 
 LIBDIR = "@LIBDIR@"
@@ -17,23 +15,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
-
-
-def run(*args):
-    """rclone, with its own messages passed on to the journal."""
-    r = fj.rclone(*args)
-    if r.stderr.strip():
-        print(r.stderr.strip(), file=sys.stderr)
-    return r.returncode
-
-
-def keep_filter_file(keep):
-    """Filter rules for copying only the never_delete folders, honouring the exclude list."""
-    rules = [f"- {p}" for p in fj.exclude_lines()] + [f"+ /{d}/**" for d in keep] + ["- **"]
-    f = tempfile.NamedTemporaryFile("w", prefix="filejump-", suffix=".filter", delete=False, encoding="utf-8")
-    f.write("\n".join(rules) + "\n")
-    f.close()
-    return f.name
+from fjcloud import Area  # noqa: E402
 
 
 def nightly():
@@ -41,30 +23,25 @@ def nightly():
         print("Syncing is paused, skipping.")
         return 0
     os.makedirs(fj.STATE_DIR, exist_ok=True)
-    archive = fj.archive_dir_name()
-    xfer = [*fj.transfer_flags(), "--stats", "10m"]
-    keep = [d for d in fj.NEVER_DELETE if os.path.isdir(os.path.join(fj.HOME, d))]
+    backend = fj.cloud()
     fj.write_state("last-start", fj.now_iso())
 
-    keep_excludes = [x for d in fj.NEVER_DELETE for x in ("--exclude", f"/{d}/**")]
-    rc = run("sync", fj.HOME, fj.REMOTE, "--backup-dir", archive, *fj.exclude_flags(), *keep_excludes, *xfer)
+    r = backend.mirror(fj.NEVER_DELETE)
+    if r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr)
+    rc = r.returncode
 
-    if keep:
-        filters = keep_filter_file(keep)
-        try:
-            rc = run("copy", fj.HOME, fj.REMOTE, "--backup-dir", archive, "--filter-from", filters, *xfer) or rc
-        finally:
-            os.unlink(filters)
-
-    # What's actually on the remote, for the badges; the old list is kept if this fails.
+    # What's actually in the cloud, for the badges; the old list is kept if this fails.
     if not fj.build_manifest():
         print("Couldn't list the backup; the badges keep the previous list.", file=sys.stderr)
 
     if rc == 0:
         fj.write_state("last-success", fj.now_iso())
-        run("delete", fj.ARCHIVE_ROOT, "--min-age", f"{fj.KEEP_VERSIONS_DAYS}d", "--rmdirs")
+        pruned = backend.prune(Area.VERSIONS, fj.KEEP_VERSIONS_DAYS)
+        if pruned.stderr.strip():
+            print(pruned.stderr.strip(), file=sys.stderr)
         cutoff = time.time() - fj.KEEP_LOGS_DAYS * 86400
-        for name in os.listdir(fj.LOG_DIR):
+        for name in os.listdir(fj.LOG_DIR) if os.path.isdir(fj.LOG_DIR) else []:
             path = os.path.join(fj.LOG_DIR, name)
             if name.startswith("backup-") and name.endswith(".log") and os.path.getmtime(path) < cutoff:
                 os.remove(path)
@@ -72,7 +49,7 @@ def nightly():
     else:
         fj.write_state("last-failure-rc", str(rc))
         fj.write_state("last-failure", fj.now_iso())
-        fj.notify("Backup FAILED", f"rclone exit {rc}. See {fj.log_path()}", urgency=2, icon="filejump-tray-error")
+        fj.notify("Backup FAILED", f"exit {rc}. See {fj.log_path()}", urgency=2, icon="filejump-tray-error")
     return rc
 
 

@@ -34,6 +34,8 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjcloud  # noqa: E402
+from fjcloud import Area, PasswordProtected  # noqa: E402
 
 LOCK_WAIT = 120
 
@@ -150,8 +152,7 @@ def cmd_backup(paths):
     sizes = {r: os.path.getsize(a) for a, r in files}
     with backup_lock():
         ui.progress(f"Backing up {plural(len(files), 'file')}…")
-        check(fj.with_list(list(sizes), "copy", fj.HOME, fj.REMOTE, "--no-traverse",
-                           "--backup-dir", fj.archive_dir_name(), *fj.transfer_flags()), "Backup")
+        check(fj.cloud().upload(list(sizes)), "Backup")
         fj.manifest_update(upsert=sizes.items())
     ui.done()
     fj.notify("Backed up", f"{plural(len(files), 'file')} ({fj.human_size(sum(sizes.values()))})")
@@ -172,22 +173,22 @@ def cmd_free(paths):
                        "You can download them again any time by double-clicking them.", ok="Free up space"):
         return
     rels = list(st)
+    backend = fj.cloud()
     with backup_lock():
         ui.progress("Checking the backup…")
-        remote = fj.remote_sizes(fj.REMOTE, rels)
+        remote = backend.sizes(Area.BACKUP, rels)
         missing = [r for r in rels if remote.get(r) != st[r].st_size]
         if missing:
             ui.progress(f"Uploading {plural(len(missing), 'file')} that weren't backed up yet…")
-            fj.with_list(missing, "copy", fj.HOME, fj.REMOTE, "--no-traverse",
-                         "--backup-dir", fj.archive_dir_name(), *fj.transfer_flags())
-            remote.update(fj.remote_sizes(fj.REMOTE, missing))
+            backend.upload(missing)
+            remote.update(backend.sizes(Area.BACKUP, missing))
         ready = [r for r in rels if remote.get(r) == st[r].st_size]
         if not ready:
             raise Abort("Couldn't confirm any of these files are in the backup, so nothing was removed.")
 
         ui.progress("Moving files to online-only storage…")
-        fj.with_list(ready, "move", fj.REMOTE, fj.CLOUD_ONLY, "--no-traverse", *fj.transfer_flags())
-        cloud = fj.remote_sizes(fj.CLOUD_ONLY, ready)
+        backend.move(Area.BACKUP, Area.ONLINE_ONLY, ready)
+        cloud = backend.sizes(Area.ONLINE_ONLY, ready)
 
         freed, put_back = [], []
         for r in ready:
@@ -203,7 +204,7 @@ def cmd_free(paths):
             os.remove(path)
             freed.append(r)
         if put_back:
-            fj.with_list(put_back, "move", fj.CLOUD_ONLY, fj.REMOTE, "--no-traverse")
+            backend.move(Area.ONLINE_ONLY, Area.BACKUP, put_back)
         fj.manifest_update(delete=freed)
     ui.done()
 
@@ -250,32 +251,32 @@ def cmd_download(paths):
             ui.info("There are no online-only files here.")
         return []
 
+    backend = fj.cloud()
     with backup_lock():
         ui.progress(f"Downloading {plural(len(entries), 'file')} from {fj.CLOUD_NAME}…")
         same = [e for e in entries if e[2] == e[3]]
         renamed = [e for e in entries if e[2] != e[3]]
         if same:
-            fj.with_list([e[2] for e in same], "copy", fj.CLOUD_ONLY, fj.HOME, "--no-traverse", *fj.transfer_flags())
+            backend.download(Area.ONLINE_ONLY, [e[2] for e in same], fj.HOME)
         for e in renamed:
-            fj.rclone("copyto", f"{fj.CLOUD_ONLY}/{e[2]}", os.path.join(fj.HOME, e[3]))
+            backend.download_one(Area.ONLINE_ONLY, e[2], os.path.join(fj.HOME, e[3]))
         got = [e for e in entries if os.path.isfile(os.path.join(fj.HOME, e[3]))
                and os.path.getsize(os.path.join(fj.HOME, e[3])) == e[4]]
 
         # Put the cloud copy back into the backup (server-side, no re-upload).
         backed = []
         got_same = [e for e in got if e[2] == e[3]]
-        if got_same and fj.with_list([e[2] for e in got_same], "move", fj.CLOUD_ONLY, fj.REMOTE,
-                                     "--no-traverse").returncode == 0:
+        if got_same and backend.move(Area.ONLINE_ONLY, Area.BACKUP, [e[2] for e in got_same]).ok:
             backed += got_same
         for e in got:
-            if e[2] != e[3] and fj.rclone("moveto", f"{fj.CLOUD_ONLY}/{e[2]}", f"{fj.REMOTE}/{e[3]}").returncode == 0:
+            if e[2] != e[3] and backend.move_one(Area.ONLINE_ONLY, e[2], Area.BACKUP, e[3]).ok:
                 backed.append(e)
         fj.manifest_update(upsert=[(e[3], e[4]) for e in backed])
 
         for e in got:
             os.remove(e[0])
         if got:  # tidy the placeholder copies the backup picked up
-            fj.with_list([e[1] for e in got], "delete", fj.REMOTE, "--no-traverse")
+            backend.delete(Area.BACKUP, [e[1] for e in got])
     ui.done()
 
     failed = len(entries) - len(got)
@@ -313,17 +314,16 @@ def cmd_history(paths):
         return
     name = os.path.basename(path)
     ui.progress(f"Looking up versions of {name}…")
-    r = fj.rclone("lsf", "--dirs-only", fj.ARCHIVE_ROOT)
-    check(r, "Looking up versions")
-    dirs = [d.rstrip("/") for d in r.stdout.splitlines() if d.strip()]
-    versions = fj.remote_sizes(fj.ARCHIVE_ROOT, [f"{d}/{rel}" for d in dirs])
+    backend = fj.cloud()
+    dirs = backend.list_dirs(Area.VERSIONS)
+    versions = backend.sizes(Area.VERSIONS, [f"{d}/{rel}" for d in dirs])
     if not versions:
         ui.info(f"No older versions of “{name}” are saved yet.\n\n"
                 "An older version is kept for a year whenever a backed-up file is changed or deleted.")
         return
     rows = [(k.split("/", 1)[0], version_label(k.split("/", 1)[0]), fj.human_size(v))
             for k, v in sorted(versions.items(), reverse=True)]
-    current = fj.remote_sizes(fj.REMOTE, [rel]).get(rel)
+    current = backend.sizes(Area.BACKUP, [rel]).get(rel)
     local_size = os.path.getsize(path)
     text = f"Older versions of “{name}”. Current file: {fj.human_size(local_size)}" + \
            ("" if current == local_size else " (not backed up yet)") + \
@@ -335,22 +335,23 @@ def cmd_history(paths):
 
 
 def restore(path, rel, version_dir, version_size):
+    backend = fj.cloud()
     with backup_lock():
         ui.progress("Saving the current file as a version…")
         save = f"{datetime.now():%Y-%m-%d}"
-        if fj.remote_sizes(fj.ARCHIVE_ROOT, [f"{save}/{rel}"]):
+        if backend.sizes(Area.VERSIONS, [f"{save}/{rel}"]):
             save = f"{datetime.now():%Y-%m-%d-%H%M%S}"
-        # Upload the local file rather than moving FileJump's copy: sizes match after a same-size edit.
-        check(fj.rclone("copyto", path, f"{fj.ARCHIVE_ROOT}/{save}/{rel}"), "Saving the current version")
+        # Upload the local file rather than moving the cloud copy: sizes match after a same-size edit.
+        check(backend.upload_one(path, Area.VERSIONS, f"{save}/{rel}"), "Saving the current version")
 
         ui.progress("Restoring the older version…")
         tmp = path + ".filejump-restore"
-        check(fj.rclone("copyto", f"{fj.ARCHIVE_ROOT}/{version_dir}/{rel}", tmp), "Downloading the older version")
+        check(backend.download_one(Area.VERSIONS, f"{version_dir}/{rel}", tmp), "Downloading the older version")
         if os.path.getsize(tmp) != version_size:
             os.remove(tmp)
             raise Abort("The downloaded version was incomplete, so the current file was left as it was.")
         os.replace(tmp, path)
-        if fj.rclone("copyto", f"{fj.ARCHIVE_ROOT}/{version_dir}/{rel}", f"{fj.REMOTE}/{rel}").returncode == 0:
+        if backend.copy_one(Area.VERSIONS, f"{version_dir}/{rel}", Area.BACKUP, rel).ok:
             fj.manifest_update(upsert=[(rel, version_size)])
     ui.done()
     fj.notify("Version restored", f"{os.path.basename(path)} — {version_label(version_dir).lower()}")
@@ -445,7 +446,6 @@ def cmd_include(paths):
 
 # ---------- setup / check / timers ----------
 
-MIN_RCLONE = (1, 53)
 
 
 def ask(prompt, default=""):
@@ -458,41 +458,18 @@ def yes(prompt, default=True):
     return default if not answer else answer in ("y", "yes")
 
 
-def rclone_plain(*args, env=None, **kw):
-    """rclone without logging/live progress, for setup and checks."""
-    cmd = [fj.RCLONE, *args] + (["--config", fj.RCLONE_CONFIG] if fj.RCLONE_CONFIG else [])
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, **kw)
-
-
-def rclone_version():
-    try:
-        out = rclone_plain("version", stdin=subprocess.DEVNULL).stdout
-    except OSError:
-        return None
-    import re
-    m = re.search(r"rclone v(\d+)\.(\d+)", out)
-    return (int(m.group(1)), int(m.group(2))) if m else None
-
-
-def password_env(command):
-    env = dict(os.environ)
-    if command:
-        env["RCLONE_PASSWORD_COMMAND"] = command
-    return env
-
-
-def setup_password():
-    """Ask for the rclone config password, check it, and store it GPG-encrypted. Returns the command."""
+def setup_password(backend):
+    """Ask for the account password, check it, and store it safely. Returns the password command."""
     while True:
         pw = getpass.getpass("rclone config password (not shown): ")
         if pw and pw == getpass.getpass("Again, to confirm: "):
             break
         print("They didn't match (or were empty). Try again.")
-    if not fj.verify_rclone_password(pw):
+    if not backend.verify_password(pw):
         print("That password doesn't unlock your rclone config, so it wasn't stored.")
         return ""
     try:
-        command = fj.store_rclone_password(pw)
+        command = backend.store_password(pw)
     except RuntimeError as e:
         print(e)
         return ""
@@ -510,51 +487,63 @@ def install_default_excludes():
     print(f"Wrote the default exclude list to {fj.EXCLUDES_FILE}")
 
 
+def choose_provider():
+    provs = fjcloud.all_providers()
+    current = fj.PROVIDER if fj.CONFIGURED else provs[0].name
+    print("Which cloud service?")
+    for i, p in enumerate(provs, 1):
+        print(f"  {i}) {p.display_name}")
+    default = next((str(i) for i, p in enumerate(provs, 1) if p.name == current), "1")
+    pick = ask("Number", default)
+    return provs[int(pick) - 1] if pick.isdigit() and 0 < int(pick) <= len(provs) else fjcloud.get_provider(current)
+
+
 def cmd_setup(_):
     if not sys.stdin.isatty():
         raise Abort("filejump setup asks questions, so run it in a terminal.")
     print(f"{fj.APP_NAME} setup. Press Enter to keep the value in [brackets].\n")
-    ver = rclone_version()
-    if ver is None:
-        raise Abort("rclone isn't installed (or isn't on PATH). Install rclone 1.53 or newer first.")
-    if ver < MIN_RCLONE:
-        raise Abort(f"rclone {ver[0]}.{ver[1]} is too old; 1.53 or newer is needed (see rclone.org/install).")
-    conf = fj.rclone_config_path()
-    if not conf or not os.path.exists(conf):
-        raise Abort("rclone has no remotes yet. Run `rclone config` to add your cloud storage, then run setup again.")
+    provider = choose_provider()
+    backend = fjcloud.create_backend(fj, provider.name)
+    print("\n" + provider.setup_help + "\n")
+    problems = backend.setup_problems()
+    if problems:
+        raise Abort("\n".join(problems))
 
     pw_cmd = fj.PASSWORD_COMMAND
-    if fj.rclone_config_encrypted(conf):
-        works = fj.password_command_works(pw_cmd)
-        if works:
+    if isinstance(backend, PasswordProtected) and backend.needs_password():
+        if backend.password_works(pw_cmd):
             print("Your rclone config is encrypted; the saved password command works.")
         else:
             print("Your rclone config is encrypted with a password. Backups run unattended, so the password\n"
                   "needs to be stored where they can read it. Setup can keep it GPG-encrypted in\n"
                   f"{fj.CONFIG_DIR}/rclone-pass.gpg (only readable with a key on this computer).")
             if yes("Store it like that?"):
-                pw_cmd = setup_password()
+                pw_cmd = setup_password(backend)
             else:
                 pw_cmd = ask("Command that prints the password instead (e.g. `pass rclone`), or blank", pw_cmd)
 
-    r = rclone_plain("listremotes", env=password_env(pw_cmd), stdin=subprocess.DEVNULL)
-    remotes = [x.strip() for x in r.stdout.splitlines() if x.strip()]
-    if r.returncode != 0 or not remotes:
-        raise Abort("Couldn't list your rclone remotes. Check `rclone listremotes` works, then run setup again.")
-    print("\nYour rclone remotes:")
-    for i, name in enumerate(remotes, 1):
-        print(f"  {i}) {name}")
-    current = fj.REMOTE.split(":", 1)[0] + ":" if fj.REMOTE else remotes[0]
-    pick = ask("Back up to which remote (number or name)", current)
-    remote = remotes[int(pick) - 1] if pick.isdigit() and 0 < int(pick) <= len(remotes) else pick
-    if not remote.endswith(":"):
-        remote += ":"
+    try:
+        accounts = backend.accounts(password_command=pw_cmd)
+    except RuntimeError as e:
+        raise Abort(f"Couldn't list your accounts ({e}). Fix that, then run setup again.")
+    if not accounts:
+        raise Abort(f"No accounts set up for {provider.display_name} yet. See the instructions above.")
+    accounts.sort(key=lambda a: not provider.matches(a[1]))  # likely matches first
+    print(f"\nYour accounts (rclone remotes){' — likely ' + provider.display_name + ' ones first' if len(accounts) > 1 else ''}:")
+    for i, (name, kind) in enumerate(accounts, 1):
+        print(f"  {i}) {name}" + (f"  ({kind})" if kind else ""))
+    current_account = backend.split_location(fj.REMOTE)[0] if fj.REMOTE else accounts[0][0]
+    pick = ask("Back up to which one (number or name)", current_account)
+    account = accounts[int(pick) - 1][0] if pick.isdigit() and 0 < int(pick) <= len(accounts) else pick
 
     host = socket.gethostname().split(".")[0] or "computer"
+    chosen = backend.split_location(backend.join_location(account, "x"))[0]  # account, normalised
+
     def folder(current_value, default):
-        cur = current_value.split(":", 1)[1] if current_value.startswith(remote) else default
-        return remote + ask(f"  folder on {remote}", cur).strip("/")
-    print(f"\nFolders on {remote} (they're created if they don't exist):")
+        acc, cur = backend.split_location(current_value)
+        keep = acc == chosen and cur  # same account as before: offer the current folder
+        return backend.join_location(account, ask(f"  folder on {account}", cur if keep else default))
+    print(f"\nFolders on {account} (they're created if they don't exist):")
     print(" Backup of your files:")
     dest = folder(fj.REMOTE, f"Backup_{host}")
     print(" Older versions and deleted files (kept for a while):")
@@ -573,10 +562,12 @@ def cmd_setup(_):
     nightly = ask("Time of the nightly full backup (HH:MM)", fj.NIGHTLY_TIME)
     quick = ask("Upload changed files every how many minutes (0 = only nightly)", str(fj.QUICK_SYNC_MINUTES))
     transfers = ask("Files to upload at once", str(fj.TRANSFERS))
-    name_default = fj.CLOUD_NAME if fj.CONFIGURED else remote.rstrip(":").replace("_", " ").title()
-    cloud_name = ask("What should the app call this storage (e.g. in “stored online in …”)", name_default)
+    same_service = fj.CONFIGURED and fj.PROVIDER == provider.name
+    cloud_name = ask("What should the app call this storage (e.g. in “stored online in …”)",
+                     fj.CLOUD_NAME if same_service else provider.default_cloud_name())
 
     fj.save_config({
+        ("backup", "provider"): provider.name,
         ("backup", "source"): source, ("backup", "remote"): dest, ("backup", "archive"): archive,
         ("backup", "cloud_only"): cloud_only, ("backup", "never_delete"): never_delete,
         ("backup", "keep_versions_days"): keep_days, ("backup", "excludes_file"): fj.EXCLUDES_FILE,
@@ -608,22 +599,15 @@ def cmd_check(_):
     problems = fj.config_problems()
     for p in problems:
         line(False, p)
+    try:
+        backend = fj.cloud()
+    except ValueError as e:  # unknown provider/backend (already listed in problems)
+        backend = None
     if not problems:
-        line(True, f"backing up {fj.HOME} to {fj.REMOTE}")
-    ver = rclone_version()
-    line(ver is not None and ver >= MIN_RCLONE,
-         f"rclone {'.'.join(map(str, ver)) if ver else 'not found'} (need 1.53 or newer)")
-    if fj.PASSWORD_COMMAND:
-        line(fj.password_command_works(), "the rclone config password command works")
-    elif fj.CONFIGURED and fj.rclone_config_encrypted(fj.rclone_config_path()):
-        line(False, "rclone config is encrypted but no password_command is set (run filejump setup)")
-    if not problems and ver:
-        import re
-        root = re.match(r"^:?[^:/]*:", fj.REMOTE).group(0)  # "name:" or ":backend:"
-        r = rclone_plain("lsf", "--max-depth", "1", root,
-                         env=password_env(fj.PASSWORD_COMMAND), stdin=subprocess.DEVNULL, timeout=120)
-        line(r.returncode == 0, f"can reach {root}" if r.returncode == 0 else
-             f"can't reach {root}: {(r.stderr.strip().splitlines() or ['unknown error'])[-1]}")
+        line(True, f"backing up {fj.HOME} to {fj.REMOTE} ({backend.provider.display_name})")
+    if backend is not None:
+        for ok, critical, text in backend.check():
+            line(ok, text, critical)
     if not os.path.exists(fj.EXCLUDES_FILE):
         line(False, f"no exclude list at {fj.EXCLUDES_FILE} (everything gets backed up)", critical=False)
     units = subprocess.run(["systemctl", "--user", "is-enabled", f"{fj.NIGHTLY_UNIT}.timer"],

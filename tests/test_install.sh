@@ -31,6 +31,7 @@ ok '[ -f "$HOME/.local/share/mime/packages/filejump-cloud.xml" ] && [ -f "$HOME/
 if [ -z "$GUI_FLAG" ]; then
   ok '[ -x "$HOME/.local/bin/filejump-tray" ] && [ -f "$XDG_DATA_HOME/nautilus-python/extensions/filejump_backup.py" ] && [ -f "$XDG_CONFIG_HOME/autostart/filejump-tray.desktop" ]' "desktop parts installed"
   ok '[ -f "$HOME/.local/share/applications/filejump-settings.desktop" ] && [ -f "$HOME/.local/lib/filejump-backup/fjsettings.py" ]' "Settings window and launcher installed"
+  ok '[ -f "$HOME/.local/lib/filejump-backup/fjcloud/rclone_backend.py" ] && "$HOME/.local/bin/filejump" status >/dev/null' "cloud-service package installed and importable"
   ok 'grep -q "^Exec=$HOME/.local/bin/filejump-tray$" "$XDG_CONFIG_HOME/autostart/filejump-tray.desktop"' "autostart points at the installed program"
 fi
 

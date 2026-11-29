@@ -39,6 +39,9 @@ log_dir = {T}/state/logs
 os.environ.update(FILEJUMP_BACKUP_CONFIG=f"{T}/config.ini", XDG_RUNTIME_DIR=f"{T}/run")
 sys.path.insert(0, f"{REPO}/lib")
 import fjbackup as fj  # noqa: E402
+from fjcloud.rclone_backend import _write_private  # noqa: E402
+
+B = fj.cloud()  # the rclone backend
 
 fails = 0
 
@@ -84,7 +87,7 @@ class Impostor:
 
 def run_in_background(*args):
     box = {}
-    t = threading.Thread(target=lambda: box.update(r=fj.rclone(*args)))
+    t = threading.Thread(target=lambda: box.update(r=B.run(*args)))
     t.start()
     return t, box
 
@@ -100,19 +103,19 @@ def wait_for(cond, seconds=10):
 
 print("== nothing running ==")
 imp = Impostor()
-ok(fj.rc_call("core/stats") is None and not any(imp.received), "no transfer: nothing sent, even with a listener")
+ok(B.rc_call("core/stats") is None and not any(imp.received), "no transfer: nothing sent, even with a listener")
 
 print("== a run file naming a process that doesn't own the port ==")
 sleeper = subprocess.Popen(["sleep", "30"])
-fj._write_private(fj.rc_run_file(), json.dumps({"pid": sleeper.pid, "port": PORT, "token": "SECRET"}))
-ok(fj.rc_call("core/stats") is None and not any(imp.received), "listener not held by that rclone: password not sent")
+_write_private(B.rc_run_file(), json.dumps({"pid": sleeper.pid, "port": PORT, "token": "SECRET"}))
+ok(B.rc_call("core/stats") is None and not any(imp.received), "listener not held by that rclone: password not sent")
 sleeper.kill()
 sleeper.wait()
-os.remove(fj.rc_run_file())
+os.remove(B.rc_run_file())
 
 print("== someone else already holds the port ==")
-r = fj.rclone("copy", f"{T}/src", f"{T}/dst-busy")
-ok(r.returncode == 0 and "--rc" not in r.args and not os.path.exists(fj.rc_run_file()),
+r = B.run("copy", f"{T}/src", f"{T}/dst-busy")
+ok(r.returncode == 0 and "--rc" not in r.args and not os.path.exists(B.rc_run_file()),
    "transfer runs without live progress, no password created")
 # (checking whether the port is free opens and closes a connection, sending nothing)
 ok(not any(imp.received), f"impostor never received any data ({len(imp.received)} empty connection checks)")
@@ -125,11 +128,11 @@ tokens = []
 for attempt in (1, 2):
     t, box = run_in_background("copy", f"{T}/src", f"{T}/dst{attempt}", "--bwlimit", "8M")
     stats = None
-    if wait_for(lambda: os.path.exists(fj.rc_run_file())):
-        mode = os.stat(fj.rc_run_file()).st_mode & 0o777
-        tokens.append(json.load(open(fj.rc_run_file()))["token"])
-        wait_for(lambda: fj.rc_call("core/stats") is not None)
-        stats = fj.rc_call("core/stats")
+    if wait_for(lambda: os.path.exists(B.rc_run_file())):
+        mode = os.stat(B.rc_run_file()).st_mode & 0o777
+        tokens.append(json.load(open(B.rc_run_file()))["token"])
+        wait_for(lambda: B.rc_call("core/stats") is not None)
+        stats = B.rc_call("core/stats")
     t.join()
     if attempt == 1:
         ok(mode == 0o600, "run file readable only by you")
@@ -137,7 +140,7 @@ for attempt in (1, 2):
         ok(tokens and tokens[0] not in " ".join(box["r"].args), "password not on rclone's command line")
         ok(not os.path.exists(os.path.join(fj.STATE_DIR, "rc-token")), "old long-lived password file removed")
     ok(box["r"].returncode == 0, f"run {attempt} succeeded")
-    ok(not os.path.exists(fj.rc_run_file()) and fj.rc_call("core/stats") is None, f"run {attempt}: file gone after")
+    ok(not os.path.exists(B.rc_run_file()) and B.rc_call("core/stats") is None, f"run {attempt}: file gone after")
 ok(len(tokens) == 2 and tokens[0] != tokens[1], "each run gets a new password")
 
 shutil.rmtree(T, ignore_errors=True)

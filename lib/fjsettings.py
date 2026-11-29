@@ -1,7 +1,6 @@
 """Settings window (GTK 3): opened from the panel icon, the Activity window, or `filejump-tray --settings`."""
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import threading
@@ -12,9 +11,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
 import fjbackup as fj  # noqa: E402
-
-_REMOTE_PREFIX = re.compile(r"^(:?[^:/]*:)(.*)$")  # "name:path" or ":backend:path"
-
+import fjcloud  # noqa: E402
+from fjcloud import PasswordProtected  # noqa: E402
 
 def in_background(work, done):
     """Run work() in a thread, then done(result, error) back on the GTK main loop."""
@@ -25,21 +23,6 @@ def in_background(work, done):
             result, error = None, e
         GLib.idle_add(lambda: done(result, error) and False)
     threading.Thread(target=runner, daemon=True).start()
-
-
-def split_remote(value):
-    m = _REMOTE_PREFIX.match(value or "")
-    return (m.group(1), m.group(2)) if m else ("", value or "")
-
-
-def join_remote(remote, folder):
-    folder = folder.strip()
-    if _REMOTE_PREFIX.match(folder):  # a full REMOTE:path typed in the box wins
-        return folder
-    remote = remote.strip()
-    if remote and not remote.endswith(":"):
-        remote += ":"
-    return remote + folder.strip("/")
 
 
 def describe_pattern(p):
@@ -85,6 +68,7 @@ class SettingsWindow(Gtk.Window):
         self.connect("delete-event", self._on_close_request)
 
         self.password_command = fj.PASSWORD_COMMAND
+        self.backend = fj.cloud()
         self.ex_lines = fj.read_exclude_file()
         self.never_delete = list(fj.NEVER_DELETE)
 
@@ -206,11 +190,20 @@ class SettingsWindow(Gtk.Window):
 
         box.pack_start(self._heading("Where it goes"), False, False, 0)
         g = self._grid()
-        remote, _ = split_remote(fj.REMOTE)
+        self.provider = Gtk.ComboBoxText()
+        for p in fjcloud.all_providers():
+            self.provider.append(p.name, p.display_name)
+        self.provider.set_active_id(self.backend.provider.name)
+        r = self._add_row(g, 0, "Cloud service", self.provider)
+        self.provider_help = self._help(self.backend.provider.setup_help)
+        self.provider_help.set_selectable(True)
+        g.attach(self.provider_help, 1, r, 1, 1)
+        r += 1
+        remote, _ = self.backend.split_location(fj.REMOTE)
         self.remote = Gtk.ComboBoxText.new_with_entry()
         self.remote.get_child().set_text(remote)
-        self.remote_note = self._help("Loading your rclone remotes…")
-        r = self._add_row(g, 0, "rclone remote", self.remote)
+        self.remote_note = self._help("Loading your accounts…")
+        r = self._add_row(g, r, "Account (rclone remote)", self.remote)
         g.attach(self.remote_note, 1, r, 1, 1)
         r += 1
         self.dest = Gtk.Entry(text=self._folder_of(fj.REMOTE, remote))
@@ -235,12 +228,22 @@ class SettingsWindow(Gtk.Window):
         add.connect("clicked", self._add_keep)
         box.pack_start(add, False, False, 0)
         self._render_keep()
+        self.provider.connect("changed", self._provider_changed)
         return box
 
-    @staticmethod
-    def _folder_of(value, remote):
-        r, folder = split_remote(value)
+    def _folder_of(self, value, remote):
+        r, folder = self.backend.split_location(value)
         return folder if r == remote else value
+
+    def _provider_changed(self, _combo):
+        old = self.backend.provider
+        self.backend = fjcloud.create_backend(fj, self.provider.get_active_id())
+        new = self.backend.provider
+        self.provider_help.set_text(new.setup_help)
+        if self.cloud_name.get_text().strip() in ("", old.default_cloud_name(), fj.CLOUD_NAME):
+            self.cloud_name.set_text(new.default_cloud_name())
+        self._load_remotes()
+        self._refresh_password_status()
 
     def _render_keep(self):
         for child in self.keep_list.get_children():
@@ -273,16 +276,23 @@ class SettingsWindow(Gtk.Window):
             self._render_keep()
 
     def _load_remotes(self):
-        def done(remotes, error):
+        backend, command = self.backend, self.password_command
+
+        def done(accounts, error):
+            if backend is not self.backend:
+                return  # the service was changed meanwhile
             if error:
-                self.remote_note.set_text(f"Couldn't list your rclone remotes ({error}). You can type one.")
+                self.remote_note.set_text(f"Couldn't list your accounts ({error}). You can type one.")
                 return
             current = self.remote.get_child().get_text()
-            for name in remotes:
+            self.remote.remove_all()
+            likely = [n for n, kind in accounts if backend.provider.matches(kind)]
+            for name in likely + [n for n, _ in accounts if n not in likely]:
                 self.remote.append_text(name)
-            self.remote.get_child().set_text(current or (remotes[0] if remotes else ""))
-            self.remote_note.set_text("Set up new remotes with rclone (Password & account > Open rclone).")
-        in_background(fj.list_remotes, done)
+            self.remote.get_child().set_text(current or (likely or [n for n, _ in accounts] or [""])[0])
+            hint = f" {backend.provider.display_name} ones are listed first." if likely and len(accounts) > 1 else ""
+            self.remote_note.set_text("Add accounts in Password & account > Open rclone config." + hint)
+        in_background(lambda: backend.accounts(password_command=command), done)
 
     # ---------- Exclusions ----------
 
@@ -452,8 +462,11 @@ class SettingsWindow(Gtk.Window):
 
     def _password_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.pack_start(self._heading("rclone config password", first=True), False, False, 0)
         self.pw_status = Gtk.Label(label="Checking…", xalign=0, wrap=True)
+        self.pw_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer_box, box = box, self.pw_section
+        outer_box.pack_start(self._heading("rclone config password", first=True), False, False, 0)
+        outer_box.pack_start(box, False, False, 0)
         box.pack_start(self.pw_status, False, False, 0)
         box.pack_start(self._help(
             "If your rclone config is encrypted, backups need its password to run while you're away. Type it here "
@@ -477,6 +490,7 @@ class SettingsWindow(Gtk.Window):
         inner.pack_start(self._help("A command that prints the password. Saved with the Save button."), False, False, 0)
         exp.add(inner)
         box.pack_start(exp, False, False, 0)
+        box = outer_box
 
         box.pack_start(self._heading("Cloud account"), False, False, 0)
         box.pack_start(self._help(
@@ -496,13 +510,22 @@ class SettingsWindow(Gtk.Window):
         return box
 
     def _refresh_password_status(self):
-        command = self.password_command
+        command, backend = self.password_command, self.backend
+        protected = isinstance(backend, PasswordProtected)
+        for w in self.pw_section.get_children()[1:]:  # keep the status line, hide the rest if not needed
+            w.set_no_show_all(not protected)
+            w.set_visible(protected)
+        if not protected:
+            self.pw_status.set_text(f"{backend.provider.display_name} doesn't use a stored password here.")
+            return
 
         def work():
-            encrypted = fj.rclone_config_encrypted()
-            return encrypted, (fj.password_command_works(command) if command else False)
+            encrypted = backend.needs_password()
+            return encrypted, (backend.password_works(command) if command else False)
 
         def done(result, error):
+            if backend is not self.backend:
+                return
             if error:
                 self.pw_status.set_text(f"Couldn't check: {error}")
                 return
@@ -527,10 +550,12 @@ class SettingsWindow(Gtk.Window):
         self.pw_button.set_sensitive(False)
         self.pw_status.set_text("Checking the password with rclone…")
 
+        backend = self.backend
+
         def work():
-            if not fj.verify_rclone_password(pw):
+            if not backend.verify_password(pw):
                 raise RuntimeError("That password doesn't unlock your rclone config, so it wasn't stored.")
-            return fj.store_rclone_password(pw)
+            return backend.store_password(pw)
 
         def done(command, error):
             self.pw_button.set_sensitive(True)
@@ -548,19 +573,19 @@ class SettingsWindow(Gtk.Window):
         in_background(work, done)
 
     def _open_rclone_config(self, _b):
+        editor = self.backend.account_editor(self.password_command) if isinstance(
+            self.backend, PasswordProtected) else None
+        if editor is None:
+            self._message("Nothing to open", f"{self.backend.provider.display_name} accounts are set up elsewhere.")
+            return
         term = find_terminal()
         if not term:
             self._message("No terminal program found.", "Run `rclone config` in a terminal yourself.",
                           Gtk.MessageType.WARNING)
             return
-        rclone = " ".join(shlex.quote(a) for a in [fj.RCLONE, "config"] +
-                          (["--config", fj.RCLONE_CONFIG] if fj.RCLONE_CONFIG else []))
-        script = f"{rclone}; echo; read -r -p 'Press Enter to close this window. ' _"
-        env = dict(os.environ)
-        if self.password_command:
-            env["RCLONE_PASSWORD_COMMAND"] = self.password_command
+        argv, env = editor
         prog, args = term
-        subprocess.Popen([prog, *args, "bash", "-c", script], env=env, start_new_session=True,
+        subprocess.Popen([prog, *args, *argv], env=env, start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _run_check(self, _b):
@@ -620,11 +645,13 @@ class SettingsWindow(Gtk.Window):
 
     def _collect(self):
         remote = self.remote.get_child().get_text().strip()
+        join = self.backend.join_location
         return {
+            ("backup", "provider"): self.provider.get_active_id() or "rclone",
             ("backup", "source"): self._source(),
-            ("backup", "remote"): join_remote(remote, self.dest.get_text()),
-            ("backup", "archive"): join_remote(remote, self.archive.get_text()),
-            ("backup", "cloud_only"): join_remote(remote, self.cloud_only.get_text()),
+            ("backup", "remote"): join(remote, self.dest.get_text()),
+            ("backup", "archive"): join(remote, self.archive.get_text()),
+            ("backup", "cloud_only"): join(remote, self.cloud_only.get_text()),
             ("backup", "never_delete"): ", ".join(self.never_delete),
             ("backup", "excludes_file"): self.excludes_file.get_text().strip(),
             ("backup", "keep_versions_days"): str(self.keep_days.get_value_as_int()),
@@ -645,9 +672,9 @@ class SettingsWindow(Gtk.Window):
 
     def _save(self, _b):
         values = self._collect()
-        if not values[("backup", "remote")].split(":")[0] and not values[("backup", "remote")].startswith(":"):
+        if not self.backend.split_location(values[("backup", "remote")])[0]:
             self.notebook.set_current_page(0)
-            self._message("Choose an rclone remote.", kind=Gtk.MessageType.WARNING)
+            self._message("Choose an account to back up to.", kind=Gtk.MessageType.WARNING)
             return
         if values[("backup", "remote")] != self.initial[("backup", "remote")] and not self._confirm(
                 "Change where the backup goes?",

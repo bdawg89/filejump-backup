@@ -80,14 +80,15 @@ cli.cmd_include([f"{H}/.cache/x"])
 ok(any("/.cache/**" in m for m in msgs), "include explains when a broader rule excludes it")
 
 print("== password storage (throwaway GPG keyring) ==")
-ok(fj.verify_rclone_password("anything"), "unencrypted rclone config: any password unlocks it")
-command = fj.store_rclone_password("s3cret pass")
+B = fj.cloud()
+ok(B.verify_password("anything"), "unencrypted rclone config: any password unlocks it")
+command = B.store_password("s3cret pass")
 r = subprocess.run(command, shell=True, capture_output=True, text=True)
 ok(r.returncode == 0 and r.stdout == "s3cret pass", "stored password decrypts back")
 ok(oct(os.stat(f"{fj.CONFIG_DIR}/rclone-pass.gpg").st_mode & 0o777) == "0o600", "password file is private")
-ok(fj.password_command_works(command) and not fj.password_command_works("false"), "password command check")
+ok(B.password_works(command) and not B.password_works("false"), "password command check")
 try:
-    fj.store_rclone_password("")
+    B.store_password("")
     ok(False, "empty password refused")
 except RuntimeError:
     ok(True, "empty password refused")
@@ -104,8 +105,8 @@ else:
     ok(fjsettings.describe_pattern("/Videos/Raw/**") == "The folder Videos/Raw", "describe: anchored folder")
     ok(fjsettings.describe_pattern("node_modules/**") == "Every folder named node_modules", "describe: any folder")
     ok(fjsettings.describe_pattern("*.iso") == "Every file ending in .iso", "describe: extension")
-    ok(fjsettings.join_remote("box:", "a/b") == "box:a/b" and fjsettings.join_remote("box", "other:x") == "other:x",
-       "remote folder joining")
+    ok(B.join_location("box:", "a/b") == "box:a/b" and B.join_location("box", "other:x") == "other:x"
+       and B.split_location(":local:/x/y") == (":local:", "/x/y"), "account + folder joining")
 
     def pump(seconds=3.0):
         end = time.time() + seconds
@@ -122,6 +123,12 @@ else:
 
     w = window()
     ok(w.dest.get_text() == "Backup_test" and w.remote.get_child().get_text() == "mycloud:", "loads remote + folder")
+    ok(w.provider.get_active_id() == "rclone" and "rclone config" in w.provider_help.get_text(),
+       "cloud service chooser shows the configured service and its setup help")
+    w.provider.set_active_id("filejump")
+    ok(w.cloud_name.get_text() == "FileJump" and "uploads.filejump.com" in w.provider_help.get_text()
+       and w.backend.provider.name == "filejump", "choosing FileJump switches backend, help and name")
+    w.provider.set_active_id("rclone")
     w._append_exclude("*.iso")
     w.ex_test.set_text("Videos/big.iso")
     ok("*.iso" in w.ex_result.get_text(), "path checker uses unsaved rules")

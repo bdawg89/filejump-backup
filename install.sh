@@ -188,7 +188,9 @@ put() {  # put MODE SRC DEST: copy with @PLACEHOLDERS@ filled in
   echo "$3" >> "$MANIFEST_LIST.new"
 }
 for f in filejump filejump-sync filejump-nightly; do put 755 "$SRC/bin/$f" "$BINDIR/$f"; done
-for f in "$SRC"/lib/*.py; do put 644 "$f" "$LIBDIR/$(basename "$f")"; done
+(cd "$SRC/lib" && find . -name '*.py' -not -path '*/__pycache__/*') | while read -r f; do
+  put 644 "$SRC/lib/$f" "$LIBDIR/${f#./}"
+done
 put 644 "$SRC/data/excludes.default" "$DATADIR/excludes.default"
 put 644 "$SRC/data/config.example.ini" "$DATADIR/config.example.ini"
 put 644 "$SRC/README.md" "$DATADIR/README.md"

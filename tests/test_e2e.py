@@ -1,6 +1,8 @@
 """End-to-end test of FileJump Backup against local folders standing in for the cloud remote.
 
 Needs only python3 and rclone; nothing outside a temporary folder is touched. Run: python3 tests/test_e2e.py
+With --backend fake it runs everything through tests/fake_backend.py instead of rclone, proving the app
+only reaches the cloud through the StorageBackend interface.
 """
 import importlib.machinery
 import importlib.util
@@ -20,6 +22,7 @@ for d in ("home/Documents/sub", "home/Pictures", "home/.cache/thing", "remote/la
 open(f"{T}/excludes.txt", "w").write("/.cache/**\n*.tmp\nnode_modules/**\n")
 open(f"{T}/config.ini", "w").write(f"""
 [backup]
+provider = {"test-local" if "--backend=fake" in sys.argv or sys.argv[-2:] == ["--backend", "fake"] else "rclone"}
 source = {T}/home
 remote = {T}/remote/laptop
 cloud_only = {T}/remote/cloud
@@ -46,6 +49,11 @@ os.environ["FILEJUMP_BACKUP_CONFIG"] = f"{T}/config.ini"
 os.environ["XDG_CONFIG_HOME"] = f"{T}/xdg-config"
 sys.path.insert(0, f"{REPO}/lib")
 import fjbackup as fj  # noqa: E402
+FAKE = fj.PROVIDER == "test-local"
+if FAKE:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fake_backend  # noqa: E402,F401  (registers the test-local backend)
+print(f"(backend: {fj.cloud().name})")
 
 notes = []
 fj.notify = lambda summary, body="", urgency=1, icon="": notes.append(summary)
@@ -99,10 +107,10 @@ def manifest():
 
 print("== config ==")
 ok(fj.CONFIGURED and fj.HOME == f"{T}/home" and fj.NEVER_DELETE == ["Pictures", "Documents", "NotThere"], "config loaded")
-ok(fj.config_problems() == [f"remote = '{T}/remote/laptop' must look like REMOTE:folder (an rclone remote and a folder).",
+ok(FAKE and fj.config_problems() == [] or fj.config_problems() == [f"remote = '{T}/remote/laptop' must look like REMOTE:folder (an rclone remote and a folder).",
                             f"cloud_only = '{T}/remote/cloud' must look like REMOTE:folder (an rclone remote and a folder).",
                             f"archive = '{T}/remote/archive' must look like REMOTE:folder (an rclone remote and a folder)."],
-   "config check flags plain paths (the test uses them on purpose)")
+   "config check: rclone flags plain paths (the test uses them on purpose); the test backend accepts them")
 fj.config_problems = lambda: []  # local folders stand in for the remote below
 ok(fj.Excludes().file_excluded(".local/state/fjb/logs/backup-x.log"), "the app's own state/logs are always excluded")
 assert fj.build_manifest() and manifest() == {}
@@ -145,29 +153,29 @@ ui.msgs.clear()
 ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 1 and "running" in ui.msgs[-1][1], "menu action reports a running backup")
 os.close(lock)
 
-print("== quick sync when rclone reports errors ==")
-real_with_list = fj.with_list
-def flaky(rels, *args, fail=(), vanish=(), change=()):
-    if args[0] != "copy": return real_with_list(rels, *args)
-    r = real_with_list([x for x in rels if x not in fail], *args)
+print("== quick sync when an upload reports errors ==")
+B = fj.cloud()
+real_upload = B.upload
+def flaky(rels, fail=(), vanish=(), change=()):
+    r = real_upload([x for x in rels if x not in fail])
     for v in vanish: os.remove(f"{H}/{v}")
     for c in change: write(c, "changed during upload, much longer now")
     r.returncode = 1
     return r
 time.sleep(1.1)
 write("Documents/gone.txt", "temp"); write("Documents/churn.txt", "c1"); write("Documents/fine.txt", "fine")
-fj.with_list = lambda rels, *a: flaky(rels, *a, fail=("Documents/gone.txt", "Documents/churn.txt"),
-                                      vanish=("Documents/gone.txt",), change=("Documents/churn.txt",))
+B.upload = lambda rels: flaky(rels, fail=("Documents/gone.txt", "Documents/churn.txt"),
+                              vanish=("Documents/gone.txt",), change=("Documents/churn.txt",))
 before = fj.read_time("quick-last-failure")
 ok(quick.main() == 0 and fj.read_time("quick-last-failure") == before, "vanished / changed-mid-upload files are not a failure")
 ok(manifest().get("Documents/fine.txt") == 4 and "Documents/churn.txt" not in manifest(), "manifest only records confirmed uploads")
-fj.with_list = real_with_list
+B.upload = real_upload
 ok(quick.main() == 0 and read(f"{R}/Documents/churn.txt") == "changed during upload, much longer now", "next run picks up the changed file")
 time.sleep(1.1)
 write("Documents/stuck.txt", "server rejected me")
-fj.with_list = lambda rels, *a: flaky(rels, *a, fail=("Documents/stuck.txt",))
+B.upload = lambda rels: flaky(rels, fail=("Documents/stuck.txt",))
 ok(quick.main() == 1 and fj.read_time("quick-last-failure") > 0, "an untouched file that failed IS reported")
-fj.with_list = real_with_list
+B.upload = real_upload
 ok(quick.main() == 0 and read(f"{R}/Documents/stuck.txt") == "server rejected me", "and is retried next run")
 
 print("== back up now ==")
@@ -271,6 +279,11 @@ ok("OnUnitActiveSec=15min" in read(f"{unit_dir}/filejump-sync.timer"), "sync tim
 fj.QUICK_SYNC_MINUTES = 0
 cli.cmd_install_units(["--no-enable"])
 ok(not os.path.exists(f"{unit_dir}/filejump-sync.timer"), "quick_sync_minutes = 0 removes the sync timer")
+
+if FAKE:
+    used = {c[0] for c in fake_backend.LocalFolderBackend.calls}
+    ok({"upload", "mirror", "move", "move_one", "download", "download_one", "upload_one", "copy_one", "delete",
+        "prune", "sizes", "iter_sizes", "list_dirs"} <= used, f"every backend operation was used ({len(used)})")
 
 print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}; notifications sent: {notes}")
 shutil.rmtree(T, ignore_errors=True)

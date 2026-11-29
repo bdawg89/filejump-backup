@@ -208,6 +208,12 @@ first, so a restore can be undone.
 
 Several computers can share one remote. Each gets its own folders.
 
+Which service you use is the `provider` setting:
+- **`filejump`:** FileJump, over WebDAV.
+- **`rclone`:** any rclone remote; this is the default.
+
+Change it in Settings > General > **Cloud service**, or with `filejump setup`.
+
 ---
 
 ## Configuration
@@ -366,6 +372,19 @@ usually because something else is using port 5590. Change `live_progress_port`. 
 
 ## How it works
 
+**Cloud services** sit behind one interface (`lib/fjcloud/`), in two pluggable layers:
+
+- A **storage backend** moves files. The interface is `StorageBackend` in `base.py`. The built-in
+  `RcloneBackend` (`rclone_backend.py`) does it with rclone.
+- A **provider** is the service itself (`providers.py`). The built-in ones are **FileJump** and
+  **Any rclone remote**. A provider says which backend reaches the service, what the service can do
+  (for example, FileJump keeps no modification times or checksums), and how to set up an account.
+
+The factory (`registry.py`) builds the right backend from `provider` in `config.ini`. The rest of the
+app only calls the backend's operations, such as upload, mirror, move, download, sizes and prune, and
+never runs rclone itself.
+
+
 - **Comparing files:** rclone compares by size, plus modification time and checksums where the remote
   supports them. The badges and the 15-minute sync compare by size, which works on every remote. A
   same-size edit is caught by the nightly sync on remotes with modification times or hashes.
@@ -405,7 +424,7 @@ usually because something else is using port 5590. Change `live_progress_port`. 
 | `~/.local/bin/filejump` | CLI; also what the menu and placeholders run |
 | `~/.local/bin/filejump-sync`, `filejump-nightly` | The two backup jobs |
 | `~/.local/bin/filejump-tray` | Panel icon and Activity window |
-| `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`, `fjsettings.py`) |
+| `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`, `fjsettings.py`) and the cloud-service package `fjcloud/` |
 | `~/.local/share/nautilus-python/extensions/filejump_backup.py` | Nautilus badges and menu |
 | `~/.local/share/filejump-backup/` | Default excludes, example config, this README, the list of installed files |
 | `~/.local/share/{icons,mime,applications}/…` | Icons, the `.cloud` file type, launchers |
@@ -440,10 +459,57 @@ those too. **Your cloud backup is never touched.**
 
 ---
 
+## Adding a cloud service
+
+**If rclone already supports the service** (most do), you only need a provider. Add it to
+`lib/fjcloud/providers.py`:
+
+```python
+@register_provider
+class GoogleDrive(Provider):
+    name = "gdrive"                    # what goes in config.ini: provider = gdrive
+    display_name = "Google Drive"
+    backend = "rclone"                 # reached through rclone
+    order = 20                         # position in the setup/Settings list
+    capability_overrides = {}          # e.g. {"modtimes": False} if the service can't keep them
+    setup_help = "Create the remote with `rclone config`: storage: drive, then sign in in the browser."
+
+    def matches(self, kind):           # which existing rclone remotes look like this service
+        return kind == "drive"
+
+    def backend_options(self):         # extra rclone flags for this service's transfers
+        return ["--drive-chunk-size", "64M"]
+```
+
+It then appears in `filejump setup` and in Settings > General > Cloud service.
+
+**If the service needs its own API or SDK instead of rclone**, also write a backend:
+
+1. Add a module in `lib/fjcloud/` with a `StorageBackend` subclass decorated with `@register_backend("name")`.
+2. Implement every abstract method in `base.py`. Python refuses to create a backend that's missing one.
+3. Optionally:
+   - `check`, `config_problems`, `setup_problems`, `accounts`;
+   - `live_progress`, `log_progress` and `recent` for the Activity window;
+   - the `PasswordProtected` mixin, if account details need a stored password.
+4. Import the module in `lib/fjcloud/__init__.py`, and point a provider at it with `backend = "name"`.
+
+**Tests:**
+- `tests/fake_backend.py` is a complete example backend. `python3 tests/test_e2e.py --backend fake`
+  runs every scenario through it.
+- `tests/test_factory.py` shows the smallest possible one.
+
 ## Development
 
 ```bash
 python3 tests/test_e2e.py
+```
+
+```bash
+python3 tests/test_e2e.py --backend fake
+```
+
+```bash
+python3 tests/test_factory.py
 ```
 
 ```bash
@@ -464,12 +530,16 @@ tests/test_distros.sh
 
 1. **`test_e2e.py`** is the end-to-end test. It uses local folders as the "remote" and needs only
    Python and rclone.
-2. **`test_rc.py`** checks that live progress only ever sends its password to the rclone process a
+   With `--backend fake` it runs everything through a pure-Python test backend instead of rclone,
+   which proves the app reaches the cloud only through the backend interface.
+2. **`test_factory.py`** checks provider and backend registration, the error messages, switching
+   service, and that a new minimal backend plugs in.
+3. **`test_rc.py`** checks that live progress only ever sends its password to the rclone process a
    run started: never to another program holding the port, and never when nothing is running.
-3. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
+4. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
    and password storage with a throwaway GPG keyring.
-4. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
+5. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
    uninstalls.
-5. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
+6. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
 
 All code runs straight from a checkout too: `bin/filejump check`.

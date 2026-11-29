@@ -13,6 +13,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+from fjcloud import Area  # noqa: E402
 
 MARGIN = 120  # seconds of overlap so files written during the previous run aren't missed
 
@@ -41,7 +42,7 @@ def verify(files, started):
     failures: the next run starts from `started` and picks up whatever they are now.
     Returns ({rel: size} that did upload, whether any untouched file failed).
     """
-    remote = fj.remote_sizes(fj.REMOTE, list(files))
+    remote = fj.cloud().sizes(Area.BACKUP, list(files))
     uploaded, missed = {}, False
     for rel, size in files.items():
         if remote.get(rel) == size:
@@ -77,8 +78,7 @@ def sync():
     since = fj.read_time("quick-since") or fj.read_time("last-start") or started - 86400
     files = dict(changed_files(since - MARGIN, fj.Excludes()))
     if files:
-        r = fj.with_list(list(files), "copy", fj.HOME, fj.REMOTE, "--no-traverse",
-                         "--backup-dir", fj.archive_dir_name(), *fj.transfer_flags())
+        r = fj.cloud().upload(list(files))
         if r.returncode != 0:
             try:
                 files, missed = verify(files, started)
