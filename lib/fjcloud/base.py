@@ -98,6 +98,16 @@ class StorageBackend(abc.ABC):
     def copy_one(self, src, src_rel, dst, dst_rel):
         """Copy one file between areas."""
 
+    def move_many(self, area, pairs):
+        """Move files within area: pairs of (old_rel, new_rel). Anything moved over is kept as a version."""
+        results = [self.move_one(area, old, area, new) for old, new in pairs]
+        return Result(0 if all(r.ok for r in results) else 1, "", "".join(r.stderr for r in results))
+
+    def copy_many(self, area, pairs):
+        """Copy files within area: pairs of (old_rel, new_rel)."""
+        results = [self.copy_one(area, old, area, new) for old, new in pairs]
+        return Result(0 if all(r.ok for r in results) else 1, "", "".join(r.stderr for r in results))
+
     @abc.abstractmethod
     def delete(self, area, rels):
         """Delete these files from area."""

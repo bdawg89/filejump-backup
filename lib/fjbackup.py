@@ -48,6 +48,7 @@ DEFAULTS = {
         "never_delete": "",
         "excludes_file": os.path.join(CONFIG_DIR, "excludes.txt"),
         "keep_versions_days": "365",
+        "detect_moves": "yes",
     },
     "schedule": {
         "nightly_time": "02:00",
@@ -60,6 +61,7 @@ DEFAULTS = {
         "password_command": "",
         "transfers": "8",
         "checkers": "16",
+        "order_by": "size,mixed,50",
     },
     "app": {
         "cloud_name": "the cloud",
@@ -87,7 +89,7 @@ def load_config(path=None):
     global CONFIG_FILE, CONFIGURED, HOME, REMOTE, CLOUD_ONLY, ARCHIVE_ROOT, NEVER_DELETE, EXCLUDES_FILE
     global KEEP_VERSIONS_DAYS, NIGHTLY_TIME, QUICK_SYNC_MINUTES, NIGHTLY_WAIT_HOURS, RCLONE, RCLONE_CONFIG
     global PASSWORD_COMMAND, TRANSFERS, CHECKERS, CLOUD_NAME, APP_NAME, RC_PORT, STATE_DIR, LOG_DIR
-    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, PROVIDER, _CLOUD
+    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, PROVIDER, _CLOUD, ORDER_BY, DETECT_MOVES
     CONFIG_FILE = path or CONFIG_FILE
     cp = configparser.ConfigParser(interpolation=None)
     cp.read_dict(DEFAULTS)
@@ -101,6 +103,7 @@ def load_config(path=None):
     NEVER_DELETE = [d.strip().strip("/") for d in b["never_delete"].split(",") if d.strip().strip("/")]
     EXCLUDES_FILE = _path(b["excludes_file"])
     KEEP_VERSIONS_DAYS = b.getint("keep_versions_days")
+    DETECT_MOVES = b.getboolean("detect_moves")
     NIGHTLY_TIME = s["nightly_time"].strip()
     QUICK_SYNC_MINUTES = s.getint("quick_sync_minutes")
     NIGHTLY_WAIT_HOURS = s.getfloat("nightly_wait_hours")
@@ -108,6 +111,7 @@ def load_config(path=None):
     RCLONE_CONFIG = _path(r["config_file"].strip())
     PASSWORD_COMMAND = os.path.expanduser(r["password_command"].strip())
     TRANSFERS, CHECKERS = r.getint("transfers"), r.getint("checkers")
+    ORDER_BY = r["order_by"].strip()
     CLOUD_NAME = a["cloud_name"].strip() or "the cloud"
     APP_NAME = "FileJump Backup"
     RC_PORT = a.getint("live_progress_port")
@@ -331,6 +335,23 @@ def iter_files(paths, excludes):
                         yield full, frel
         elif is_regular(p) and not excludes.file_excluded(rel):
             yield os.path.abspath(p), rel
+
+
+def scan_source(excludes=None):
+    """Yield (rel, stat) for every regular file under the source folder that gets backed up."""
+    excludes = excludes or Excludes()
+    for dirpath, dirnames, filenames in os.walk(HOME):
+        drel = os.path.relpath(dirpath, HOME)
+        drel = "" if drel == "." else drel + "/"
+        dirnames[:] = [d for d in dirnames if not excludes.dir_excluded(drel + d)]
+        for name in filenames:
+            rel = drel + name
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and "\n" not in name and not excludes.file_excluded(rel):
+                yield rel, st
 
 
 def is_regular(path):

@@ -92,7 +92,10 @@ class RcloneBackend(StorageBackend, PasswordProtected):
             os.unlink(f.name)
 
     def transfer_flags(self):
-        return ["--transfers", str(self.s.TRANSFERS), "--checkers", str(self.s.CHECKERS),
+        # --order-by size,mixed,50: half the slots take the biggest files, so they start at the beginning
+        # instead of crawling alone at the end (most services cap each connection's speed).
+        order = ["--order-by", self.s.ORDER_BY] if getattr(self.s, "ORDER_BY", "") else []
+        return ["--transfers", str(self.s.TRANSFERS), "--checkers", str(self.s.CHECKERS), *order,
                 *self.provider.backend_options()]
 
     def versions_today(self):
@@ -106,7 +109,7 @@ class RcloneBackend(StorageBackend, PasswordProtected):
 
     def upload(self, rels):
         return self.run_with_list(rels, "copy", self.s.HOME, self.s.REMOTE, "--no-traverse",
-                                  "--backup-dir", self.versions_today(), *self.transfer_flags())
+                                  "--backup-dir", self.versions_today(), *self.transfer_flags(), *_backlog(rels))
 
     def mirror(self, never_delete):
         versions = self.versions_today()
@@ -162,6 +165,32 @@ class RcloneBackend(StorageBackend, PasswordProtected):
 
     def copy_one(self, src, src_rel, dst, dst_rel):
         return self.run("copyto", self._at(src, src_rel), self._at(dst, dst_rel))
+
+    def move_many(self, area, pairs):
+        return self._many("move", area, pairs)
+
+    def copy_many(self, area, pairs):
+        return self._many("copy", area, pairs)
+
+    def _many(self, verb, area, pairs):
+        """Group by (old folder, new folder) so a renamed folder is one rclone run, whatever its size."""
+        groups, single = {}, []
+        for old, new in pairs:
+            if os.path.basename(old) == os.path.basename(new):
+                groups.setdefault((os.path.dirname(old), os.path.dirname(new)), []).append(os.path.basename(old))
+            else:
+                single.append((old, new))
+        loc, rc, err = self.location(area), 0, ""
+        for (old_dir, new_dir), names in groups.items():
+            src = f"{loc}/{old_dir}" if old_dir else loc
+            dst = f"{loc}/{new_dir}" if new_dir else loc
+            r = self.run_with_list(names, verb, src, dst, "--no-traverse", "--backup-dir", self.versions_today(),
+                                   *self.transfer_flags())
+            rc, err = rc or r.returncode, err + r.stderr
+        for old, new in single:
+            r = (self.move_one if verb == "move" else self.copy_one)(area, old, area, new)
+            rc, err = rc or r.returncode, err + r.stderr
+        return Result(rc, "", err)
 
     def delete(self, area, rels):
         return self.run_with_list(rels, "delete", self.location(area), "--no-traverse")
@@ -430,6 +459,11 @@ class RcloneBackend(StorageBackend, PasswordProtected):
 
     def recent(self, lines, limit=40):
         return rclone_log.recent(lines, limit)
+
+
+def _backlog(rels):
+    """rclone orders transfers within its backlog (10,000 by default); make it hold the whole list."""
+    return ["--max-backlog", str(min(len(rels), 200_000))] if len(rels) > 10_000 else []
 
 
 def _write_private(path, text):

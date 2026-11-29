@@ -410,6 +410,22 @@ never runs rclone itself.
   a password made for that run (see [Security](#security)). The Activity window polls `core/stats` every
   second. Without it, the window reads rclone's progress lines from the log.
 
+**Speed.** Many services cap each connection's speed; FileJump gives each upload a few hundred KB/s.
+So the speed comes from three things:
+
+- **Many uploads at once** (`transfers`):
+  - **FileJump:** 50 at once fills about 100 Mbit/s.
+  - **Faster connection:** raise it in Settings > Advanced; 100 is a good start.
+  - **If the service pushes back:** lower it again. The backup log then shows `429` or "too many requests".
+- **Biggest files first** (`order_by = size,mixed,50`): half the upload slots take the largest files,
+  so a 9 GB video starts at the beginning instead of crawling alone at the end.
+  - **The limit:** one big file can't go faster than one connection. Over WebDAV, rclone can't split it.
+- **Not uploading moved files** (`detect_moves`): when a file of 1 MB or more disappears from one place
+  and a file with the same name and size appears somewhere else, the cloud copy is moved instead of
+  uploading again.
+  - **When it doesn't match:** two candidates with the same name and size, or small files. They're uploaded as usual.
+  - **Out of a never-delete folder:** the cloud copy is copied rather than moved, so the backup keeps it there.
+
 **Provider-specific notes:**
 - **Server-side moves:** Free up space and Download move files on the server. On remotes without
   server-side move (some WebDAV and SFTP setups), rclone downloads and re-uploads instead, which is slower.
@@ -448,7 +464,9 @@ those too. **Your cloud backup is never touched.**
 
 ## Limitations
 
-- **Deletes and renames** reach the backup at the nightly run; the 15-minute sync only uploads.
+- **Deletes** reach the backup at the nightly run.
+- **Moves and renames:** files of 1 MB or more are moved in the cloud within a sync. Smaller ones are
+  uploaded again at the new path, and the old copy is removed at the nightly run.
 - **Not instant:** it checks every few minutes rather than watching every folder, because large home
   folders exceed Linux's file-watch limit.
 - **Remotes without modification times or hashes** (e.g. some WebDAV services) can't notice an edit

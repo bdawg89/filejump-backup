@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Upload files created or changed since the last sync (run every few minutes by filejump-sync.timer).
 
-The nightly full backup (filejump-nightly) handles deletes and renames.
+Files that were only moved or renamed are moved in the cloud instead (see fjmoves). The nightly full
+backup (filejump-nightly) handles deletes.
 """
 import os
-import stat
 import sys
 import time
 
@@ -13,26 +13,10 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjmoves  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
 MARGIN = 120  # seconds of overlap so files written during the previous run aren't missed
-
-
-def changed_files(since, excludes):
-    for dirpath, dirnames, filenames in os.walk(fj.HOME):
-        drel = os.path.relpath(dirpath, fj.HOME)
-        drel = "" if drel == "." else drel + "/"
-        dirnames[:] = [d for d in dirnames if not excludes.dir_excluded(drel + d)]
-        for name in filenames:
-            rel = drel + name
-            try:
-                st = os.lstat(os.path.join(dirpath, name))
-            except OSError:
-                continue
-            # ctime too: copies that keep an old mtime (camera imports, cp -p, unzip) still count.
-            if (stat.S_ISREG(st.st_mode) and max(st.st_mtime, st.st_ctime) >= since
-                    and "\n" not in name and not excludes.file_excluded(rel)):
-                yield rel, st.st_size
 
 
 def verify(files, started):
@@ -76,7 +60,15 @@ def main():
 def sync():
     started = time.time()
     since = fj.read_time("quick-since") or fj.read_time("last-start") or started - 86400
-    files = dict(changed_files(since - MARGIN, fj.Excludes()))
+    files, big = {}, []
+    for rel, st in fj.scan_source():
+        # ctime too: copies that keep an old mtime (camera imports, cp -p, unzip) still count.
+        if max(st.st_mtime, st.st_ctime) >= since - MARGIN:
+            files[rel] = st.st_size
+        if st.st_size >= fjmoves.MIN_SIZE:
+            big.append((rel, st.st_size))
+    for rel in fjmoves.move_instead_of_upload(fj.cloud(), big):
+        files.pop(rel, None)  # moved in the cloud: nothing to upload
     if files:
         r = fj.cloud().upload(list(files))
         if r.returncode != 0:

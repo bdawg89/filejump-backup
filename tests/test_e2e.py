@@ -269,6 +269,50 @@ ok(fj.paused_until() and abs(fj.paused_until() - time.time() - 7200) < 5, "pause
 cli.cmd_resume([])
 ok(fj.paused_until() is None and "started" in notes, "resume clears pause and starts a sync")
 
+print("== moved and renamed files ==")
+B = fj.cloud()
+uploaded = []
+real_upload = B.upload
+B.upload = lambda rels: (uploaded.extend(rels), real_upload(rels))[1]
+BIG = 1_200_000
+time.sleep(1.1)
+os.makedirs(f"{H}/Videos/trip")
+for name in ("a.mov", "b.mov"):
+    open(f"{H}/Videos/trip/{name}", "wb").write(os.urandom(BIG))
+write("Videos/trip/small.txt", "small")
+write("Pictures/big.jpg", "x" * BIG)
+ok(nightly.main() == 0 and manifest().get("Videos/trip/a.mov") == BIG, "big files backed up")
+time.sleep(1.1)
+os.rename(f"{H}/Videos/trip", f"{H}/Videos/holiday")  # renaming a folder keeps its files' ctime
+uploaded.clear()
+ok(quick.main() == 0 and os.path.exists(f"{R}/Videos/holiday/a.mov") and os.path.exists(f"{R}/Videos/holiday/b.mov")
+   and not os.path.exists(f"{R}/Videos/trip/a.mov"), "renamed folder: big files moved in the cloud within one sync")
+ok(not {"Videos/holiday/a.mov", "Videos/holiday/b.mov"} & set(uploaded), f"...without uploading them again (uploaded: {uploaded})")
+m = manifest()
+ok(m.get("Videos/holiday/a.mov") == BIG and "Videos/trip/a.mov" not in m, "manifest follows the move")
+os.rename(f"{H}/Pictures/big.jpg", f"{H}/Videos/big.jpg")
+uploaded.clear()
+ok(quick.main() == 0 and read(f"{R}/Videos/big.jpg") == "x" * BIG and read(f"{R}/Pictures/big.jpg") == "x" * BIG
+   and "Videos/big.jpg" not in uploaded, "moved out of a never-delete folder: copied in the cloud, original kept")
+time.sleep(1.1)
+os.makedirs(f"{H}/one"); os.makedirs(f"{H}/two")
+os.rename(f"{H}/Videos/holiday/b.mov", f"{H}/one/b.mov")
+open(f"{H}/two/b.mov", "wb").write(os.urandom(BIG))  # same name and size, different file
+uploaded.clear()
+ok(quick.main() == 0 and {"one/b.mov", "two/b.mov"} <= set(uploaded), "ambiguous match (two candidates): uploaded, not moved")
+ok(os.path.exists(f"{R}/Videos/holiday/b.mov"), "...and the old copy wasn't touched")
+time.sleep(1.1)
+os.rename(f"{H}/Videos/holiday/small.txt", f"{H}/Videos/small-moved.txt")
+uploaded.clear()
+ok(quick.main() == 0 and "Videos/small-moved.txt" in uploaded, "small files are simply uploaded")
+os.rename(f"{H}/Videos/holiday", f"{H}/Videos/holiday-2026")
+uploaded.clear()
+ok(nightly.main() == 0 and os.path.exists(f"{R}/Videos/holiday-2026/a.mov") and not os.path.exists(f"{R}/Videos/holiday/a.mov"),
+   "nightly backup moves renamed folders too")
+ok(not os.path.exists(f"{A}/{time.strftime('%Y-%m-%d')}/Videos/holiday/a.mov"),
+   "...rather than re-uploading (a re-upload would have archived the old path)")
+B.upload = real_upload
+
 print("== systemd timers ==")
 cli.cmd_install_units(["--no-enable"])
 unit_dir = f"{T}/xdg-config/systemd/user"

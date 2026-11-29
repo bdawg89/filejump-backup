@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Nightly full backup (run by filejump-nightly.timer).
 
+0. move files that were only moved or renamed, in the cloud, instead of uploading them again;
 1. mirror the source into the backup (changed and deleted files move to versions/<date> instead of being
    lost; deletions in the never_delete folders aren't copied);
 2. list the whole backup into the manifest for the Nautilus badges;
@@ -15,6 +16,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjmoves  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
 
@@ -25,6 +27,10 @@ def nightly():
     os.makedirs(fj.STATE_DIR, exist_ok=True)
     backend = fj.cloud()
     fj.write_state("last-start", fj.now_iso())
+
+    # Moved or renamed files: move them in the cloud first, so the sync below doesn't upload them again.
+    fjmoves.move_instead_of_upload(
+        backend, [(rel, st.st_size) for rel, st in fj.scan_source() if st.st_size >= fjmoves.MIN_SIZE])
 
     r = backend.mirror(fj.NEVER_DELETE)
     if r.stderr.strip():
