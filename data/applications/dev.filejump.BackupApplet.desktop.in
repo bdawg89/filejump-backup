@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=FileJump Backup
+Comment=Backup status, uploads and queued actions
+Type=Application
+Icon=filejump-backup
+Exec=@BINDIR@/cosmic-applet-filejump
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;backup;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto

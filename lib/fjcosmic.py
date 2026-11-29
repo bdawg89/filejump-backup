@@ -153,3 +153,59 @@ def remove():
     else:
         os.remove(config_path())
     return True
+
+
+# ---------- the panel applet ----------
+
+APPLET_ID = "dev.filejump.BackupApplet"
+_WINGS = re.compile(r"^\s*Some\(\(\[(?P<left>.*?)\],\s*\[(?P<right>.*?)\]\)\)\s*$", re.S)
+
+
+def panel_layout_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "cosmic", "com.system76.CosmicPanel.Panel", "v1", "plugins_wings")
+
+
+def _read_wings():
+    """(left, right) applet ids of the top panel's two sides. Raises ValueError if it isn't that shape."""
+    try:
+        with open(panel_layout_path(), encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        raise ValueError("no panel layout yet (open Settings > Desktop > Panel once)")
+    m = _WINGS.match(text)
+    if not m:
+        raise ValueError("the panel layout isn't in the expected format")
+    ids = lambda part: re.findall(r'"((?:[^"\\]|\\.)*)"', part)  # noqa: E731
+    return ids(m.group("left")), ids(m.group("right"))
+
+
+def _write_wings(left, right):
+    side = lambda items: "".join(f'    "{i}",\n' for i in items)  # noqa: E731
+    path = panel_layout_path()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"Some(([\n{side(left)}], [\n{side(right)}]))")
+    os.replace(tmp, path)
+
+
+def add_applet():
+    """Put the applet on the right of the top panel, before the tray. Returns False if it was already there."""
+    left, right = _read_wings()
+    if APPLET_ID in left or APPLET_ID in right:
+        return False
+    tray = "com.system76.CosmicAppletStatusArea"
+    at = right.index(tray) if tray in right else 0
+    _write_wings(left, right[:at] + [APPLET_ID] + right[at:])
+    return True
+
+
+def remove_applet():
+    try:
+        left, right = _read_wings()
+    except ValueError:
+        return False
+    if APPLET_ID not in left and APPLET_ID not in right:
+        return False
+    _write_wings([i for i in left if i != APPLET_ID], [i for i in right if i != APPLET_ID])
+    return True

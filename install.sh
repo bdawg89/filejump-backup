@@ -8,6 +8,7 @@ Usage: ./install.sh [options]
 
   --install-deps   install missing packages with your package manager (asks for sudo)
   --no-gui         command line and timers only: no panel icon, Nautilus badges or dialogs
+  --cosmic-applet  also build and use the COSMIC panel applet (needs Rust; see README)
   --no-setup       don't run `filejump setup` afterwards
   --no-enable      install the timers but don't turn them on
   --prefix DIR     where to install (default ~/.local)
@@ -19,11 +20,12 @@ dependencies listed in README.md are installed.
 EOF
 }
 
-PREFIX="$HOME/.local"; GUI=1; SETUP=1; ENABLE=1; DEPS=0; YES=0
+PREFIX="$HOME/.local"; GUI=1; SETUP=1; ENABLE=1; DEPS=0; YES=0; APPLET=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --install-deps) DEPS=1 ;;
     --no-gui) GUI=0 ;;
+    --cosmic-applet) APPLET=1 ;;
     --no-setup) SETUP=0 ;;
     --no-enable) ENABLE=0 ;;
     --prefix) PREFIX="${2:?--prefix needs a folder}"; shift ;;
@@ -208,6 +210,24 @@ if [ "$GUI" = 1 ]; then
   put 644 "$SRC/nautilus/filejump_backup.py" "$EXTDIR/filejump_backup.py"
 fi
 
+# The COSMIC panel applet: built from applet/ with --cosmic-applet; an installed one is kept on reinstall.
+APPLET_BIN="$BINDIR/cosmic-applet-filejump"
+APPLET_DESKTOP="$SHAREDIR/applications/dev.filejump.BackupApplet.desktop"
+if [ "$GUI" = 1 ] && [ "$APPLET" = 1 ]; then
+  step "Building the COSMIC panel applet (the first build takes several minutes)"
+  command -v cargo >/dev/null || die "the applet needs Rust (cargo): see https://rustup.rs"
+  if ! (cd "$SRC/applet" && cargo build --release 2>&1 | tail -3); then
+    die "the applet didn't build (see above). It needs the development packages for xkbcommon, fontconfig, freetype and expat (Debian/Ubuntu: libxkbcommon-dev libfontconfig-dev libfreetype-dev libexpat1-dev pkgconf)."
+  fi
+  [ -x "$SRC/applet/target/release/cosmic-applet-filejump" ] || die "the applet didn't build (see above)"
+  install -Dm755 "$SRC/applet/target/release/cosmic-applet-filejump" "$APPLET_BIN"
+  echo "$APPLET_BIN" >> "$MANIFEST_LIST.new"
+  put 644 "$SRC/data/applications/dev.filejump.BackupApplet.desktop.in" "$APPLET_DESKTOP"
+elif [ "$GUI" = 1 ] && [ -x "$APPLET_BIN" ]; then
+  echo "$APPLET_BIN" >> "$MANIFEST_LIST.new"  # keep the one already built
+  put 644 "$SRC/data/applications/dev.filejump.BackupApplet.desktop.in" "$APPLET_DESKTOP"
+fi
+
 # Files from a previous version that this one no longer installs.
 if [ -f "$MANIFEST_LIST" ]; then
   sort -u "$MANIFEST_LIST.new" > "$MANIFEST_LIST.sorted"
@@ -246,13 +266,20 @@ fi
 
 # ---------- desktop session ----------
 
-if [ "$GUI" = 1 ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && [ -f "$CONFIG" ]; then
+if [ "$GUI" = 1 ] && [ "$APPLET" = 1 ] && [ -f "$CONFIG" ]; then
+  step "Adding the applet to the COSMIC panel"
+  "$FJ" panel applet || warn "add “FileJump Backup” yourself in Settings > Desktop > Panel > Configure panel applets"
+elif [ "$GUI" = 1 ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && [ -f "$CONFIG" ] \
+     && ! grep -qE '^panel *= *applet' "$CONFIG"; then
   pkill -f "python3 $BINDIR/[f]ilejump-tray" >/dev/null 2>&1 || true
   pkill -f "$BINDIR/[f]ilejump-tray" >/dev/null 2>&1 || true
   sleep 1
   setsid -f "$BINDIR/filejump-tray" >/dev/null 2>&1 < /dev/null || true
   say ""
-  say "Panel icon started. Restart Nautilus to load the badges:  nautilus -q"
+  say "Panel icon started."
+fi
+if [ "$GUI" = 1 ] && [ -f "$CONFIG" ]; then
+  say "Restart Nautilus to load the badges:  nautilus -q"
 fi
 say ""
 say "Installed FileJump Backup. Documentation: $DATADIR/README.md"

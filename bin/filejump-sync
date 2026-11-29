@@ -15,6 +15,7 @@ sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
 import fjfolders  # noqa: E402
 import fjmoves  # noqa: E402
+import fjqueue  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
 MARGIN = 120  # seconds of overlap so files written during the previous run aren't missed
@@ -60,6 +61,18 @@ def main():
 
 
 def sync():
+    # Scan and say what we'll work on while no queued action is running; actions on other files then run
+    # alongside the upload, and actions on these files wait for it (see fjqueue).
+    with fjqueue.job_lock():
+        started, files, moves, folders = scan()
+        fjqueue.publish_busy(set(files) | {rel for old, new, _ in moves for rel in (old, new)})
+    try:
+        return upload(started, files, moves, folders)
+    finally:
+        fjqueue.clear_busy()
+
+
+def scan():
     started = time.time()
     since = fj.read_time("quick-since") or fj.read_time("last-start") or started - 86400
     files, big = {}, []
@@ -72,7 +85,12 @@ def sync():
             files[rel] = st.st_size
         if st.st_size >= fjmoves.MIN_SIZE:
             big.append((rel, st.st_size))
-    for rel in fjmoves.move_instead_of_upload(fj.cloud(), big):
+    moves = fjmoves.find_moves(big) if fj.DETECT_MOVES else []
+    return started, files, moves, folders
+
+
+def upload(started, files, moves, folders):
+    for rel in fjmoves.apply_moves(fj.cloud(), moves):
         files.pop(rel, None)  # moved in the cloud: nothing to upload
     if files:
         r = fj.cloud().upload(list(files))

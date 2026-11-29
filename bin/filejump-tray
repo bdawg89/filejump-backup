@@ -27,7 +27,9 @@ if LIBDIR.startswith("@"):  # running from a source checkout
 sys.path.insert(0, LIBDIR)
 import fjactivity as act  # noqa: E402
 import fjbackup as fj  # noqa: E402
+import fjqueue  # noqa: E402
 import fjsettings  # noqa: E402
+from fjstatus import Status, progress_text, when  # noqa: E402
 
 _settings_window = None
 
@@ -44,18 +46,6 @@ def open_settings(on_saved=None):
 
 CLI = os.path.join(fj.BINDIR, "filejump")
 ICON_DIR = os.path.join(fj.ICONDIR, "hicolor", "scalable", "status")
-SERVICES = tuple(f"{u}.service" for kind in ("nightly", "sync") for u in fj.unit_names(kind))
-
-
-def when(t):
-    if not t:
-        return "never"
-    d, today = datetime.fromtimestamp(t), datetime.now().date()
-    if d.date() == today:
-        return f"today at {d:%H:%M}"
-    if (today - d.date()).days == 1:
-        return f"yesterday at {d:%H:%M}"
-    return f"{d:%a %d %b} at {d:%H:%M}"
 
 
 def spawn(*cmd):
@@ -68,67 +58,6 @@ def open_log():
         spawn("xdg-open", log)
 
 
-def running_since():
-    """Wall-clock start of whichever backup service is running, or None."""
-    out = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState,InactiveExitTimestampMonotonic",
-                          *SERVICES], capture_output=True, text=True).stdout
-    starts = []
-    for block in out.strip().split("\n\n"):
-        props = dict(line.partition("=")[::2] for line in block.splitlines())
-        if props.get("ActiveState") in ("active", "activating", "reloading"):
-            mono = int(props.get("InactiveExitTimestampMonotonic") or 0) / 1e6
-            starts.append(time.time() - (time.monotonic() - mono) if mono else time.time())
-    return min(starts) if starts else None
-
-
-def progress_text(stats):
-    """'70.1 GB of 82.6 GB · 830 KB/s · 5 h left'."""
-    parts = []
-    if stats["total"]:
-        parts.append(f"{fj.human_size(stats['bytes'])} of {fj.human_size(stats['total'])}")
-    parts += [act.speed_text(stats["speed"]), act.eta_text(stats["eta"])]
-    return " · ".join(p for p in parts if p)
-
-
-class Status:
-    """One reading of everything the icon, menu and window show."""
-
-    def __init__(self):
-        self.paused = fj.paused_until()
-        self.started = running_since()
-        self.stats, self.recent = act.snapshot(self.started)
-        self.syncing = self.started is not None or (self.stats is not None and self.stats["live"])
-        self.ok = max(fj.read_time("last-success"), fj.read_time("quick-last-success"))
-        self.bad = max(fj.read_time("last-failure"), fj.read_time("quick-last-failure"))
-
-    @property
-    def icon_and_text(self):
-        if self.paused:
-            return "filejump-tray-paused", f"Paused until {when(self.paused)}"
-        if self.syncing:
-            return "filejump-tray-syncing", self.activity_line
-        if self.bad > self.ok:
-            return "filejump-tray-error", f"Couldn't sync ({when(self.bad)})"
-        return "filejump-tray-ok", "Your files are backed up"
-
-    @property
-    def activity_line(self):
-        s = self.stats
-        if not s:
-            return "Looking for changes…"
-        n = len(s["items"])
-        if n:
-            head = f"Uploading {n} file{'s' if n != 1 else ''}"
-        elif s["checking"]:
-            head = "Checking files…"
-        else:
-            head = "Syncing…"
-        if s["total"]:
-            head += f" · {min(100, round(100 * s['bytes'] / s['total']))}%"
-        eta = act.eta_text(s["eta"])
-        return f"{head} · {eta}" if eta else head
-
-
 class ActivityWindow(Gtk.Window):
     def __init__(self, tray):
         super().__init__(title=fj.APP_NAME)
@@ -136,7 +65,7 @@ class ActivityWindow(Gtk.Window):
         self.set_default_size(560, 640)
         self.set_icon_name("filejump-backup")
         self.connect("delete-event", lambda *_a: self.hide() or True)
-        self.now_rows, self.recent_key, self.timer = {}, None, None
+        self.now_rows, self.recent_key, self.queue_key, self.timer = {}, None, None, None
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=18)
         self.add(outer)
@@ -172,6 +101,11 @@ class ActivityWindow(Gtk.Window):
         now_scroll.set_propagate_natural_height(True)
         now_scroll.add(self.now_list)
         outer.pack_start(now_scroll, False, False, 0)
+
+        self.queue_heading = self._heading("Queued actions")
+        outer.pack_start(self.queue_heading, False, False, 6)
+        self.queue_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        outer.pack_start(self.queue_list, False, False, 0)
 
         outer.pack_start(self._heading("Recently synced"), False, False, 6)
         self.recent_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, activate_on_single_click=True)
@@ -261,7 +195,7 @@ class ActivityWindow(Gtk.Window):
         icon, text = st.icon_and_text
         self.state_icon.set_from_icon_name(icon, Gtk.IconSize.DIALOG)
         self.title.set_markup(f"<big><b>{GLib.markup_escape_text(text)}</b></big>")
-        self.subtitle.set_text(f"Last synced {when(st.ok)}")
+        self.subtitle.set_text(st.last_line)
         self.pause_button.set_label("Resume syncing" if st.paused else "Pause for 2 hours")
 
         s = st.stats if st.syncing else None
@@ -288,6 +222,7 @@ class ActivityWindow(Gtk.Window):
         self.note.set_visible(bool(self.note.get_text()))
         self._update_now(s["items"] if s else [])
         self._update_recent(st.recent)
+        self._update_queue(st)
 
     def _update_now(self, items):
         names = {i["name"] for i in items}
@@ -311,6 +246,34 @@ class ActivityWindow(Gtk.Window):
                 parts[0] += f" of {fj.human_size(item['size'])}"
             parts += [act.speed_text(item["speed"]), act.eta_text(item["eta"])]
             info.set_text(" · ".join(p for p in parts if p))
+
+    def _update_queue(self, st):
+        running = st.running_job["id"] if st.running_job else None
+        key = tuple((j["id"], j["id"] == running) for j in st.queued)
+        if key == self.queue_key:
+            return
+        self.queue_key = key
+        for child in self.queue_list.get_children():
+            self.queue_list.remove(child)
+        for job in st.queued:
+            row = Gtk.Box(spacing=10, margin=6)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text.pack_start(Gtk.Label(label=fjqueue.label(job), xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE),
+                            False, False, 0)
+            if job["id"] == running:
+                state = "Running now"
+            else:
+                state = "Waiting: those files are being backed up right now" if job.get("told") else "Up next"
+            text.pack_start(self._small_label(state, wrap=False), False, False, 0)
+            row.pack_start(text, True, True, 0)
+            if job["id"] != running:
+                cancel = Gtk.Button(label="Cancel")
+                cancel.connect("clicked", lambda _b, j=job["id"]: (fjqueue.cancel(j), self.update(Status())))
+                row.pack_end(cancel, False, False, 0)
+            self.queue_list.add(row)
+        self.queue_list.show_all()
+        self.queue_heading.set_visible(bool(st.queued))
+        self.queue_list.set_visible(bool(st.queued))
 
     def _update_recent(self, recent):
         key = tuple((r["name"], r["when"], r["error"]) for r in recent)
@@ -396,13 +359,15 @@ class Tray:
 
     def refresh(self):
         st = Status()
+        if st.queued and not st.running_job and not fjqueue.runner_alive():
+            spawn(CLI, "run-queue")
         icon, status = st.icon_and_text
         if (icon, status) != self.shown:
             self.ind.set_icon_full(icon, status)
             self.ind.set_title(f"{fj.APP_NAME} — {status}")
             self.shown = (icon, status)
         self.status_item.set_label(status)
-        self.last_item.set_label(f"Last synced {when(st.ok)}")
+        self.last_item.set_label(st.last_line)
         self.pause_item.set_visible(not st.paused)
         self.resume_item.set_visible(bool(st.paused))
         return True
@@ -421,18 +386,45 @@ def main():
             f.write(want or "activity")
         return 0
 
-    if AppIndicator is None:
-        # No tray library: still offer the windows, quitting when they close.
-        print("No AppIndicator library (libayatana-appindicator), so there's no panel icon.", file=sys.stderr)
+    if AppIndicator is None or fj.PANEL == "applet":
+        # No panel icon here (the COSMIC applet shows the status, or there's no tray library): just open the
+        # window asked for, and quit once every window is closed.
+        if AppIndicator is None and fj.PANEL != "applet":
+            print("No AppIndicator library (libayatana-appindicator), so there's no panel icon.", file=sys.stderr)
         if not want:
-            return 1
-        if want == "settings":
-            win = open_settings()
-            win.connect("destroy", lambda *_a: Gtk.main_quit())
-        else:
-            win = ActivityWindow(None)
-            win.connect("hide", lambda *_a: Gtk.main_quit())
-            win.open()
+            return 0 if fj.PANEL == "applet" else 1
+        windows = set()
+
+        def closed(win):
+            windows.discard(win)
+            if not windows:
+                Gtk.main_quit()
+
+        def show(request):
+            if request == "settings":
+                win = open_settings()
+                if win not in windows:
+                    windows.add(win)
+                    win.connect("destroy", closed)
+            else:
+                win = next((w for w in windows if isinstance(w, ActivityWindow)), None) or ActivityWindow(None)
+                if win not in windows:
+                    windows.add(win)
+                    win.connect("hide", closed)
+                win.open()
+
+        def check_request():
+            try:
+                with open(show_flag) as f:
+                    request = f.read().strip()
+                os.unlink(show_flag)
+            except OSError:
+                return True
+            show(request)
+            return True
+
+        show(want)
+        GLib.timeout_add(500, check_request)
         Gtk.main()
         return 0
 

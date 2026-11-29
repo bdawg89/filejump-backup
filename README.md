@@ -100,6 +100,32 @@ history and state are kept.
 
 ## Everyday use
 
+### COSMIC panel applet
+
+On COSMIC, the status can live in the top panel as a proper applet. Install with
+`./install.sh --cosmic-applet`; it needs Rust, plus the development packages below.
+
+- **The icon** shows the backup state. Clicking it opens a popup with:
+  - the status and last sync time;
+  - overall progress, and each file uploading with its own progress bar;
+  - **Queued actions**, with **Cancel** on waiting ones;
+  - recently synced files;
+  - **Sync now**, **Pause 2 h / Resume**, **Settings** and **Log**.
+- **Right-click it** for the menu the tray icon had:
+  - Show activity…, Sync now;
+  - Pause syncing for 2, 8 or 24 hours, or Resume;
+  - Open my files, View backup log, Settings….
+- **It replaces the tray icon** below, so you don't get two.
+- **Switching:** `filejump panel icon` goes back to the tray icon, and `filejump panel applet` returns
+  to the applet. The applet is added just left of the system tray; move it in Settings > Desktop >
+  Panel.
+- **Build packages:**
+  - Debian/Ubuntu/Pop!_OS: `libxkbcommon-dev libfontconfig-dev libfreetype-dev libexpat1-dev pkgconf`
+  - Fedora: `libxkbcommon-devel fontconfig-devel freetype-devel expat-devel`
+  - Arch: `libxkbcommon fontconfig freetype2 expat`
+- **The code** is in `applet/`, built from System76's COSMIC applet template on libcosmic. It gets its
+  data from `filejump watch`, which prints the status as JSON every 2 seconds.
+
 ### Panel icon
 
 The icon shows one of four states: **backed up**, **syncing**, **paused**, or **error** (the last sync
@@ -135,6 +161,22 @@ make sense (for example, no remote) are refused, and your config is left as it w
 3. It's kept GPG-encrypted, and backups use it straight away.
 
 Do this again after changing the password in rclone.
+
+### The action queue
+
+**Back up now**, **Free up space**, **Always keep on this device** / double-click, and **Restore**
+(from Version history) go into a queue and run one at a time, oldest first. Questions such as
+"Free up 2 GB?" or which version to restore are asked when you click, so nothing interrupts you later.
+
+- **An action runs straight away** unless the sync running at that moment is working on one of its
+  files. Then it waits until that sync is done, and you get one notification saying so. Actions on
+  other files carry on alongside the upload.
+- **The nightly backup works on everything**, so actions wait for it.
+- **Where to see it:** the Activity window lists **Queued actions**, what's running now and what's
+  waiting, with **Cancel** for waiting ones. In a terminal: `filejump queue` (and `filejump queue
+  cancel ID`).
+- **After a log-out or restart:** queued actions are kept, and the panel icon starts them again.
+- **Don't back up** / **Back up again** only edit the exclude list, so they never wait.
 
 ### Activity window
 
@@ -225,9 +267,10 @@ first, so a restore can be undone.
   - Steam games
 
   The app's own logs and state are always excluded.
-- **One backup at a time.** A 15-minute sync that comes due while another backup runs is skipped. The
-  nightly backup waits up to `nightly_wait_hours` (2) for a running sync, then skips that night; the
-  system log shows this. Right-click actions wait 2 minutes, then say a backup is running.
+- **One sync at a time.** A 15-minute sync that comes due while another sync runs is skipped. The
+  nightly backup waits for a running sync and then runs. Set `nightly_wait_hours` to make it give up
+  after that many hours and skip the night instead (0, the default, means as long as it takes).
+- **Right-click actions never fail because a backup is running.** They go into a queue (below).
 
 ---
 
@@ -274,6 +317,7 @@ filejump free PATH...          # make online-only
 filejump download PATH...      # bring online-only files back
 filejump open FILE.cloud       # download and open
 filejump history FILE          # version history / restore
+filejump queue                 # actions waiting to run (filejump queue cancel ID)
 filejump exclude PATH...       # stop backing these up
 filejump include PATH...       # back them up again
 filejump install-units         # rewrite and turn on the timers from the config
@@ -431,7 +475,11 @@ never runs rclone itself.
   2. `rclone copy` for the never-delete folders.
   3. Streams `rclone lsf -R` into `manifest.sqlite`.
   4. Deletes archive versions older than `keep_versions_days`.
-- **Locking:** every backup takes a `flock` lock, so they never overlap.
+- **Locking and the queue:**
+  - The syncs take a `flock` lock, so they never overlap each other.
+  - Right-click actions are jobs in `STATE_DIR/queue`, run one at a time.
+  - A sync, while no job is running, publishes the files it's working on (`busy.json`). A job waits only
+    if it touches those; the nightly backup publishes "everything".
 - **Free up space:**
   1. Uploads anything missing.
   2. Moves files server-side from `remote` to `cloud_only` and checks their sizes there.
@@ -473,6 +521,7 @@ So the speed comes from three things:
 | `~/.local/bin/filejump` | CLI; also what the menu and placeholders run |
 | `~/.local/bin/filejump-sync`, `filejump-nightly` | The two backup jobs |
 | `~/.local/bin/filejump-tray` | Panel icon and Activity window |
+| `~/.local/bin/cosmic-applet-filejump` | COSMIC panel applet (with `--cosmic-applet`) |
 | `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`, `fjsettings.py`) and the cloud-service package `fjcloud/` |
 | `~/.local/share/nautilus-python/extensions/filejump_backup.py` | Nautilus badges and menu |
 | `~/.local/share/filejump-backup/` | Default excludes, example config, this README, the list of installed files |
@@ -577,6 +626,10 @@ python3 tests/test_cosmic.py
 ```
 
 ```bash
+python3 tests/test_queue.py
+```
+
+```bash
 python3 tests/test_settings.py
 ```
 
@@ -600,10 +653,12 @@ tests/test_distros.sh
    badges, folders reacting to a new file straight away, and the right-click menu.
 5. **`test_cosmic.py`** checks the COSMIC Files actions: your own actions kept, ours refreshed without
    duplicates, removed cleanly, and an unreadable file left alone.
-6. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
+6. **`test_queue.py`** checks the queue's rules: what may run while a sync works, order, cancelling,
+   being told once, one runner at a time, and a crashed sync not blocking it.
+7. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
    and password storage with a throwaway GPG keyring.
-7. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
+8. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
    uninstalls.
-8. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
+9. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
 
 All code runs straight from a checkout too: `bin/filejump check`.

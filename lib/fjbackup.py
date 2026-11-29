@@ -53,7 +53,7 @@ DEFAULTS = {
     "schedule": {
         "nightly_time": "02:00",
         "quick_sync_minutes": "15",
-        "nightly_wait_hours": "2",
+        "nightly_wait_hours": "0",
     },
     "rclone": {
         "rclone": "rclone",
@@ -66,6 +66,7 @@ DEFAULTS = {
     "app": {
         "cloud_name": "the cloud",
         "live_progress_port": "5590",
+        "panel": "icon",
     },
     "paths": {
         "state_dir": os.path.join(_XDG_STATE, "filejump-backup"),
@@ -89,7 +90,7 @@ def load_config(path=None):
     global CONFIG_FILE, CONFIGURED, HOME, REMOTE, CLOUD_ONLY, ARCHIVE_ROOT, NEVER_DELETE, EXCLUDES_FILE
     global KEEP_VERSIONS_DAYS, NIGHTLY_TIME, QUICK_SYNC_MINUTES, NIGHTLY_WAIT_HOURS, RCLONE, RCLONE_CONFIG
     global PASSWORD_COMMAND, TRANSFERS, CHECKERS, CLOUD_NAME, APP_NAME, RC_PORT, STATE_DIR, LOG_DIR
-    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, PROVIDER, _CLOUD, ORDER_BY, DETECT_MOVES
+    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, PROVIDER, _CLOUD, ORDER_BY, DETECT_MOVES, PANEL
     CONFIG_FILE = path or CONFIG_FILE
     cp = configparser.ConfigParser(interpolation=None)
     cp.read_dict(DEFAULTS)
@@ -115,6 +116,7 @@ def load_config(path=None):
     CLOUD_NAME = a["cloud_name"].strip() or "the cloud"
     APP_NAME = "FileJump Backup"
     RC_PORT = a.getint("live_progress_port")
+    PANEL = a["panel"].strip() or "icon"
     STATE_DIR, LOG_DIR = _path(p["state_dir"]), _path(p["log_dir"])
     LOCKFILE = _path(p["lock_file"]) or os.path.join(
         os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), f"filejump-backup-{os.getuid()}.lock")
@@ -376,7 +378,11 @@ def unit_names(kind):
 # ---------- lock / pause ----------
 
 def acquire_lock(timeout):
+    """The sync lock (an fd), waiting up to timeout seconds; None = as long as it takes."""
     fd = os.open(LOCKFILE, os.O_WRONLY | os.O_CREAT, 0o644)
+    if timeout is None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
     deadline = time.monotonic() + timeout
     while True:
         try:

@@ -82,6 +82,36 @@ try:
 except ValueError:
     ok(open(fjcosmic.config_path()).read() == "not ron at all", "an unreadable file is left alone")
 
+print("== panel applet ==")
+try:
+    fjcosmic.add_applet()
+    ok(False, "no panel layout yet: says so")
+except ValueError as e:
+    ok("no panel layout" in str(e), "no panel layout yet: says so")
+layout = """Some(([
+    "com.system76.CosmicPanelWorkspacesButton",
+    "com.system76.CosmicPanelAppButton",
+], [
+    "com.system76.CosmicAppletInputSources",
+    "com.system76.CosmicAppletStatusArea",
+    "com.system76.CosmicAppletPower",
+]))"""
+os.makedirs(os.path.dirname(fjcosmic.panel_layout_path()), exist_ok=True)
+open(fjcosmic.panel_layout_path(), "w").write(layout)
+ok(fjcosmic.add_applet() and fjcosmic._read_wings()[1] == ["com.system76.CosmicAppletInputSources", fjcosmic.APPLET_ID,
+   "com.system76.CosmicAppletStatusArea", "com.system76.CosmicAppletPower"], "added on the right, before the tray")
+ok(not fjcosmic.add_applet() and fjcosmic._read_wings()[1].count(fjcosmic.APPLET_ID) == 1, "adding again: no duplicate")
+ok(fjcosmic._read_wings()[0] == ["com.system76.CosmicPanelWorkspacesButton", "com.system76.CosmicPanelAppButton"],
+   "left side untouched")
+ok(fjcosmic.remove_applet() and open(fjcosmic.panel_layout_path()).read().replace(" ", "").replace("\n", "")
+   == layout.replace(" ", "").replace("\n", ""), "removing restores the layout")
+open(fjcosmic.panel_layout_path(), "w").write("None")
+try:
+    fjcosmic.add_applet()
+    ok(False, "an unexpected layout is left alone")
+except ValueError:
+    ok(open(fjcosmic.panel_layout_path()).read() == "None", "an unexpected layout is left alone")
+
 shutil.rmtree(T, ignore_errors=True)
 print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

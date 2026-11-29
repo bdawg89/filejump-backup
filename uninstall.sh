@@ -48,6 +48,14 @@ EOF
 fi
 
 [ -x "$BINDIR/filejump" ] && "$BINDIR/filejump" cosmic-files remove 2>/dev/null | sed 's/^/  /' || true
+# Take the applet out of the COSMIC panel layout (the panel then stops it).
+[ -f "$PREFIX/lib/filejump-backup/fjcosmic.py" ] && python3 - "$PREFIX/lib/filejump-backup" <<'EOF' || true
+import sys
+sys.path.insert(0, sys.argv[1])
+import fjcosmic
+if fjcosmic.remove_applet():
+    print("  Removed the applet from the COSMIC panel.")
+EOF
 echo "Turning off the timers…"
 systemctl --user disable --now filejump-nightly.timer filejump-sync.timer >/dev/null 2>&1 || true
 rm -f "$UNIT_DIR"/filejump-{nightly,sync}.{service,timer}

@@ -446,7 +446,7 @@ class SettingsWindow(Gtk.Window):
         r = self._add_row(g, r, "Upload changed files every (minutes)", self.quick, "0 = only the nightly backup.")
         self.wait = self._spin(0, 24, fj.NIGHTLY_WAIT_HOURS, digits=1, step=0.5)
         self._add_row(g, r, "If a sync is still running, wait up to (hours)", self.wait,
-                      "After that, the nightly backup skips that night.")
+                      "0 = as long as it takes: it runs as soon as the sync finishes. Otherwise it skips that night.")
         box.pack_start(g, False, False, 0)
 
         box.pack_start(self._heading("How long to keep things"), False, False, 0)

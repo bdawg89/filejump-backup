@@ -1,0 +1,17 @@
+[package]
+name = "cosmic-applet-filejump"
+version = "1.0.0"
+edition = "2024"
+description = "FileJump Backup status and activity in the COSMIC panel"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "wayland", "winit"]
+
+[profile.release]
+lto = "thin"

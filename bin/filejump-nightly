@@ -18,6 +18,7 @@ sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
 import fjfolders  # noqa: E402
 import fjmoves  # noqa: E402
+import fjqueue  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
 
@@ -26,6 +27,16 @@ def nightly():
         print("Syncing is paused, skipping.")
         return 0
     os.makedirs(fj.STATE_DIR, exist_ok=True)
+    # This works on everything, so queued actions wait for it (after any one that's running finishes).
+    with fjqueue.job_lock():
+        fjqueue.publish_busy(everything=True)
+    try:
+        return run_nightly()
+    finally:
+        fjqueue.clear_busy()
+
+
+def run_nightly():
     backend = fj.cloud()
     fj.write_state("last-start", fj.now_iso())
 
@@ -66,8 +77,14 @@ def main():
     if problems:
         print("Not set up:", *problems, sep="\n  ", file=sys.stderr)
         return 1
-    # Wait for a regular sync or a menu action to finish rather than skipping the night.
-    fd = fj.acquire_lock(fj.NIGHTLY_WAIT_HOURS * 3600)
+    # Wait for a running sync to finish, then back up (nightly_wait_hours = 0: as long as it takes).
+    if fj.NIGHTLY_WAIT_HOURS > 0:
+        fd = fj.acquire_lock(fj.NIGHTLY_WAIT_HOURS * 3600)
+    else:
+        fd = fj.acquire_lock(0)
+        if fd is None:
+            print("A sync is running; the nightly backup starts as soon as it finishes.", flush=True)
+            fd = fj.acquire_lock(None)
     if fd is None:
         print(f"Another backup has been running for {fj.NIGHTLY_WAIT_HOURS:g} hours, exiting.")
         return 0

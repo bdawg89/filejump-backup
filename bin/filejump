@@ -15,6 +15,10 @@
   filejump exclude PATH...    stop backing these up
   filejump include PATH...    back these up again
   filejump cosmic-files install|remove   add/remove the right-click actions in COSMIC Files
+  filejump queue [cancel ID]  list (or cancel) actions waiting to run
+  filejump run-queue          run whatever is queued
+  filejump watch [SECONDS]    print the status as JSON lines (for the COSMIC panel applet)
+  filejump panel applet|icon  show the status as the COSMIC panel applet, or a tray icon
   filejump install-units [--no-enable]   (re)write the systemd timers from the config
   filejump notify SUMMARY [BODY] [URGENCY]
   filejump version
@@ -36,9 +40,10 @@ if LIBDIR.startswith("@"):  # running from a source checkout
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
 import fjcloud  # noqa: E402
+import fjqueue  # noqa: E402
 from fjcloud import Area, PasswordProtected  # noqa: E402
 
-LOCK_WAIT = 120
+QUEUE_WAIT = True  # keep running the queue until waiting jobs can run (tests turn this off)
 
 
 class UI:
@@ -119,20 +124,6 @@ class Abort(Exception):
     pass
 
 
-@contextlib.contextmanager
-def backup_lock():
-    fd = fj.acquire_lock(0)
-    if fd is None:
-        ui.progress("Waiting for the backup that's running to finish…")
-        fd = fj.acquire_lock(LOCK_WAIT)
-    if fd is None:
-        raise Abort("A backup is running right now. Try again when it finishes.")
-    try:
-        yield
-    finally:
-        os.close(fd)
-
-
 def check(result, what):
     if result.returncode != 0:
         tail = (result.stderr.strip().splitlines() or ["see the backup log"])[-1]
@@ -145,16 +136,15 @@ def plural(n, word):
 
 # ---------- back up now ----------
 
-def cmd_backup(paths):
+def job_backup(paths):
     files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
     if not files:
         ui.info("There's nothing here that gets backed up (it's empty or excluded).")
         return
     sizes = {r: os.path.getsize(a) for a, r in files}
-    with backup_lock():
-        ui.progress(f"Backing up {plural(len(files), 'file')}…")
-        check(fj.cloud().upload(list(sizes)), "Backup")
-        fj.manifest_update(upsert=sizes.items())
+    ui.progress(f"Backing up {plural(len(files), 'file')}…")
+    check(fj.cloud().upload(list(sizes)), "Backup")
+    fj.manifest_update(upsert=sizes.items())
     ui.done()
     fj.notify("Backed up", f"{plural(len(files), 'file')} ({fj.human_size(sum(sizes.values()))})")
 
@@ -173,7 +163,21 @@ def collapse_folders(folders):
     return made, kept
 
 
-def cmd_free(paths):
+def ask_free(paths):
+    """The confirmation, asked when you click (the work itself waits in the queue)."""
+    folders = [p for p in paths if os.path.isdir(p) and not os.path.islink(p)]
+    files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
+    if not files:
+        return True  # nothing to free: the job just tidies fully online-only folders into shortcuts
+    total = sum(os.lstat(a).st_size for a, _ in files)
+    return ui.question(f"Free up {fj.human_size(total)} by making {plural(len(files), 'file')} online-only?\n\n"
+                       f"They'll be removed from this computer and kept only in {fj.CLOUD_NAME}. "
+                       "You can download them again any time by double-clicking them."
+                       + ("\n\nEach folder becomes a single shortcut; double-click it to download the whole "
+                          "folder again." if folders else ""), ok="Free up space")
+
+
+def job_free(paths):
     folders = [os.path.abspath(p) for p in paths if os.path.isdir(p) and not os.path.islink(p)]
     files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
     if not files:
@@ -185,47 +189,39 @@ def cmd_free(paths):
                 "or already online-only, stay as they are.")
         return
     st = {r: os.lstat(a) for a, r in files}
-    total = sum(s.st_size for s in st.values())
-    if not ui.question(f"Free up {fj.human_size(total)} by making {plural(len(files), 'file')} online-only?\n\n"
-                       f"They'll be removed from this computer and kept only in {fj.CLOUD_NAME}. "
-                       "You can download them again any time by double-clicking them."
-                       + ("\n\nEach folder becomes a single shortcut; double-click it to download the whole "
-                          "folder again." if folders else ""), ok="Free up space"):
-        return
     rels = list(st)
     backend = fj.cloud()
-    with backup_lock():
-        ui.progress("Checking the backup…")
-        remote = backend.sizes(Area.BACKUP, rels)
-        missing = [r for r in rels if remote.get(r) != st[r].st_size]
-        if missing:
-            ui.progress(f"Uploading {plural(len(missing), 'file')} that weren't backed up yet…")
-            backend.upload(missing)
-            remote.update(backend.sizes(Area.BACKUP, missing))
-        ready = [r for r in rels if remote.get(r) == st[r].st_size]
-        if not ready:
-            raise Abort("Couldn't confirm any of these files are in the backup, so nothing was removed.")
+    ui.progress("Checking the backup…")
+    remote = backend.sizes(Area.BACKUP, rels)
+    missing = [r for r in rels if remote.get(r) != st[r].st_size]
+    if missing:
+        ui.progress(f"Uploading {plural(len(missing), 'file')} that weren't backed up yet…")
+        backend.upload(missing)
+        remote.update(backend.sizes(Area.BACKUP, missing))
+    ready = [r for r in rels if remote.get(r) == st[r].st_size]
+    if not ready:
+        raise Abort("Couldn't confirm any of these files are in the backup, so nothing was removed.")
 
-        ui.progress("Moving files to online-only storage…")
-        backend.move(Area.BACKUP, Area.ONLINE_ONLY, ready)
-        cloud = backend.sizes(Area.ONLINE_ONLY, ready)
+    ui.progress("Moving files to online-only storage…")
+    backend.move(Area.BACKUP, Area.ONLINE_ONLY, ready)
+    cloud = backend.sizes(Area.ONLINE_ONLY, ready)
 
-        freed, put_back = [], []
-        for r in ready:
-            if cloud.get(r) != st[r].st_size:
-                continue
-            path = os.path.join(fj.HOME, r)
-            now = os.lstat(path)
-            if (now.st_size, now.st_mtime_ns) != (st[r].st_size, st[r].st_mtime_ns) or \
-                    os.path.lexists(path + fj.PLACEHOLDER_SUFFIX):
-                put_back.append(r)
-                continue
-            fj.write_placeholder(path + fj.PLACEHOLDER_SUFFIX, r, st[r].st_size)
-            os.remove(path)
-            freed.append(r)
-        if put_back:
-            backend.move(Area.ONLINE_ONLY, Area.BACKUP, put_back)
-        fj.manifest_update(delete=freed)
+    freed, put_back = [], []
+    for r in ready:
+        if cloud.get(r) != st[r].st_size:
+            continue
+        path = os.path.join(fj.HOME, r)
+        now = os.lstat(path)
+        if (now.st_size, now.st_mtime_ns) != (st[r].st_size, st[r].st_mtime_ns) or \
+                os.path.lexists(path + fj.PLACEHOLDER_SUFFIX):
+            put_back.append(r)
+            continue
+        fj.write_placeholder(path + fj.PLACEHOLDER_SUFFIX, r, st[r].st_size)
+        os.remove(path)
+        freed.append(r)
+    if put_back:
+        backend.move(Area.ONLINE_ONLY, Area.BACKUP, put_back)
+    fj.manifest_update(delete=freed)
     ui.done()
 
     made, kept = collapse_folders(folders)
@@ -258,7 +254,7 @@ def placeholders_in(paths):
             yield os.path.abspath(p)
 
 
-def cmd_download(paths):
+def job_download(paths):
     """Returns the local paths that were downloaded."""
     entries, conflicts, folders = [], [], []
     for ph in placeholders_in(paths):
@@ -284,46 +280,45 @@ def cmd_download(paths):
         return []
 
     backend = fj.cloud()
-    with backup_lock():
-        ui.progress(f"Downloading {plural(len(entries), 'file')} from {fj.CLOUD_NAME}…")
-        same = [e for e in entries if e[2] == e[3]]
-        renamed = [e for e in entries if e[2] != e[3]]
-        if same:
-            backend.download(Area.ONLINE_ONLY, [e[2] for e in same], fj.HOME)
-        for e in renamed:
-            backend.download_one(Area.ONLINE_ONLY, e[2], os.path.join(fj.HOME, e[3]))
-        got = [e for e in entries if os.path.isfile(os.path.join(fj.HOME, e[3]))
-               and os.path.getsize(os.path.join(fj.HOME, e[3])) == e[4]]
+    ui.progress(f"Downloading {plural(len(entries), 'file')} from {fj.CLOUD_NAME}…")
+    same = [e for e in entries if e[2] == e[3]]
+    renamed = [e for e in entries if e[2] != e[3]]
+    if same:
+        backend.download(Area.ONLINE_ONLY, [e[2] for e in same], fj.HOME)
+    for e in renamed:
+        backend.download_one(Area.ONLINE_ONLY, e[2], os.path.join(fj.HOME, e[3]))
+    got = [e for e in entries if os.path.isfile(os.path.join(fj.HOME, e[3]))
+           and os.path.getsize(os.path.join(fj.HOME, e[3])) == e[4]]
 
-        # Put the cloud copy back into the backup (server-side, no re-upload).
-        backed = []
-        got_same = [e for e in got if e[2] == e[3]]
-        if got_same and backend.move(Area.ONLINE_ONLY, Area.BACKUP, [e[2] for e in got_same]).ok:
-            backed += got_same
-        for e in got:
-            if e[2] != e[3] and backend.move_one(Area.ONLINE_ONLY, e[2], Area.BACKUP, e[3]).ok:
-                backed.append(e)
-        fj.manifest_update(upsert=[(e[3], e[4]) for e in backed])
+    # Put the cloud copy back into the backup (server-side, no re-upload).
+    backed = []
+    got_same = [e for e in got if e[2] == e[3]]
+    if got_same and backend.move(Area.ONLINE_ONLY, Area.BACKUP, [e[2] for e in got_same]).ok:
+        backed += got_same
+    for e in got:
+        if e[2] != e[3] and backend.move_one(Area.ONLINE_ONLY, e[2], Area.BACKUP, e[3]).ok:
+            backed.append(e)
+    fj.manifest_update(upsert=[(e[3], e[4]) for e in backed])
 
-        for e in got:
-            if e[0]:
-                os.remove(e[0])
-        tidy = [e[1] for e in got if e[1]]
-        got_set = set(got)
-        for ph, ph_rel, target, dirs, mine in folders:
-            missing = [e for e in mine if e not in got_set]
-            if len(missing) == len(mine):
-                continue  # nothing came down: keep the folder shortcut as it was
-            for d in dirs:
-                os.makedirs(os.path.join(fj.HOME, target, d), exist_ok=True)
-            for e in missing:  # whatever didn't download stays online-only, as a file placeholder
-                local = os.path.join(fj.HOME, e[3]) + fj.PLACEHOLDER_SUFFIX
-                os.makedirs(os.path.dirname(local), exist_ok=True)
-                fj.write_placeholder(local, e[2], e[4])
-            os.remove(ph)
-            tidy.append(ph_rel)
-        if tidy:  # tidy the placeholder copies the backup picked up
-            backend.delete(Area.BACKUP, tidy)
+    for e in got:
+        if e[0]:
+            os.remove(e[0])
+    tidy = [e[1] for e in got if e[1]]
+    got_set = set(got)
+    for ph, ph_rel, target, dirs, mine in folders:
+        missing = [e for e in mine if e not in got_set]
+        if len(missing) == len(mine):
+            continue  # nothing came down: keep the folder shortcut as it was
+        for d in dirs:
+            os.makedirs(os.path.join(fj.HOME, target, d), exist_ok=True)
+        for e in missing:  # whatever didn't download stays online-only, as a file placeholder
+            local = os.path.join(fj.HOME, e[3]) + fj.PLACEHOLDER_SUFFIX
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            fj.write_placeholder(local, e[2], e[4])
+        os.remove(ph)
+        tidy.append(ph_rel)
+    if tidy:  # tidy the placeholder copies the backup picked up
+        backend.delete(Area.BACKUP, tidy)
     ui.done()
 
     failed = len(entries) - len(got)
@@ -337,10 +332,10 @@ def cmd_download(paths):
     return [os.path.join(fj.HOME, e[3]) for e in got]
 
 
-def cmd_open(paths):
+def job_open(paths):
     placeholder = os.path.abspath(paths[0])
     folder = fj.is_folder_placeholder(placeholder)
-    got = cmd_download(paths[:1])
+    got = job_download(paths[:1])
     if folder:  # open the folder that came back, not every file in it
         target = placeholder[:-len(fj.PLACEHOLDER_SUFFIX)]
         got = [target] if got and os.path.isdir(target) else []
@@ -384,28 +379,30 @@ def cmd_history(paths):
     chosen = ui.choose(text, ["Version", "Size"], rows, ok="Restore")
     if not chosen:
         return
-    restore(path, rel, chosen, versions[f"{chosen}/{rel}"])
+    return enqueue("restore", [path], {"version": chosen, "size": versions[f"{chosen}/{rel}"]})
 
 
-def restore(path, rel, version_dir, version_size):
+def job_restore(path, version_dir, version_size):
+    rel = fj.rel_of(path)
+    if rel is None or not os.path.isfile(path):
+        raise Abort(f"{os.path.basename(path)} isn't there any more, so nothing was restored.")
     backend = fj.cloud()
-    with backup_lock():
-        ui.progress("Saving the current file as a version…")
-        save = f"{datetime.now():%Y-%m-%d}"
-        if backend.sizes(Area.VERSIONS, [f"{save}/{rel}"]):
-            save = f"{datetime.now():%Y-%m-%d-%H%M%S}"
-        # Upload the local file rather than moving the cloud copy: sizes match after a same-size edit.
-        check(backend.upload_one(path, Area.VERSIONS, f"{save}/{rel}"), "Saving the current version")
+    ui.progress("Saving the current file as a version…")
+    save = f"{datetime.now():%Y-%m-%d}"
+    if backend.sizes(Area.VERSIONS, [f"{save}/{rel}"]):
+        save = f"{datetime.now():%Y-%m-%d-%H%M%S}"
+    # Upload the local file rather than moving the cloud copy: sizes match after a same-size edit.
+    check(backend.upload_one(path, Area.VERSIONS, f"{save}/{rel}"), "Saving the current version")
 
-        ui.progress("Restoring the older version…")
-        tmp = path + ".filejump-restore"
-        check(backend.download_one(Area.VERSIONS, f"{version_dir}/{rel}", tmp), "Downloading the older version")
-        if os.path.getsize(tmp) != version_size:
-            os.remove(tmp)
-            raise Abort("The downloaded version was incomplete, so the current file was left as it was.")
-        os.replace(tmp, path)
-        if backend.copy_one(Area.VERSIONS, f"{version_dir}/{rel}", Area.BACKUP, rel).ok:
-            fj.manifest_update(upsert=[(rel, version_size)])
+    ui.progress("Restoring the older version…")
+    tmp = path + ".filejump-restore"
+    check(backend.download_one(Area.VERSIONS, f"{version_dir}/{rel}", tmp), "Downloading the older version")
+    if os.path.getsize(tmp) != version_size:
+        os.remove(tmp)
+        raise Abort("The downloaded version was incomplete, so the current file was left as it was.")
+    os.replace(tmp, path)
+    if backend.copy_one(Area.VERSIONS, f"{version_dir}/{rel}", Area.BACKUP, rel).ok:
+        fj.manifest_update(upsert=[(rel, version_size)])
     ui.done()
     fj.notify("Version restored", f"{os.path.basename(path)} — {version_label(version_dir).lower()}")
 
@@ -414,6 +411,100 @@ def restore(path, rel, version_dir, version_size):
 
 def start_quick_sync():
     subprocess.run(["systemctl", "--user", "start", "--no-block", f"{fj.SYNC_UNIT}.service"])
+
+
+# ---------- the queue ----------
+
+def cmd_backup(paths):
+    return enqueue("backup", paths)
+
+
+def cmd_free(paths):
+    if ask_free(paths):
+        return enqueue("free", paths)
+
+
+def cmd_download(paths):
+    return enqueue("download", paths)
+
+
+def cmd_open(paths):
+    return enqueue("open", paths[:1])
+
+
+def execute(job):
+    """Do one queued job; returns what the action returns. Problems are shown, not raised."""
+    paths, extra = job["paths"], job.get("extra") or {}
+    actions = {"backup": lambda: job_backup(paths), "free": lambda: job_free(paths),
+               "download": lambda: job_download(paths), "open": lambda: job_open(paths),
+               "restore": lambda: job_restore(paths[0], extra["version"], int(extra["size"]))}
+    action = actions.get(job.get("command"))
+    if action is None:
+        ui.error(f"Unknown queued action {job.get('command')!r}; it was skipped.")
+        return None
+    try:
+        return action()
+    except (Abort, RuntimeError) as e:
+        ui.error(str(e))
+    finally:
+        ui.done()
+
+
+def tell_waiting(job):
+    fj.notify("Waiting to run", f"{fjqueue.label(job)}: these files are being backed up right now. It starts "
+                                "as soon as that's done. (Activity window: see or cancel it.)", urgency=0)
+
+
+def enqueue(command, paths, extra=None):
+    """Queue an action and run the queue here unless another process already is.
+    Returns the action's result if it ran in this process."""
+    job = fjqueue.add(command, paths, extra)
+    results = {}
+
+    def run_one(j):
+        results[j["id"]] = execute(j)
+
+    fjqueue.run(run_one, wait=QUEUE_WAIT, on_wait=tell_waiting)  # None: another process runs the queue
+    return results.get(job["id"])
+
+
+def cmd_run_queue(_):
+    """Run whatever is queued (the panel icon starts this for jobs left over, e.g. after a log-out)."""
+    fjqueue.run(execute, wait=True, on_wait=tell_waiting)
+
+
+def cmd_watch(args):
+    """Print the backup's status as one JSON line every few seconds (for the COSMIC panel applet).
+
+    Also starts queued actions that nothing is running (e.g. after a log-out), like the panel icon does.
+    """
+    import json
+    import fjstatus
+    interval = float(args[0]) if args and args[0].replace(".", "", 1).isdigit() else 2.0
+    while True:
+        st = fjstatus.Status()
+        if st.queued and not st.running_job and not fjqueue.runner_alive():
+            subprocess.Popen([os.path.join(fj.BINDIR, "filejump"), "run-queue"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            print(json.dumps(fjstatus.to_json(st)), flush=True)
+        except BrokenPipeError:  # the applet went away: leave quietly
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return
+        time.sleep(interval)
+
+
+def cmd_queue(args):
+    if args[:1] == ["cancel"] and len(args) == 2:
+        print("Cancelled." if fjqueue.cancel(args[1]) else "Not cancelled: it's running, or already done.")
+        return
+    running = fjqueue.running_job()
+    queued = fjqueue.jobs()
+    if not queued:
+        print("Nothing queued.")
+    for job in queued:
+        state = "running" if running and running["id"] == job["id"] else "waiting"
+        print(f"{job['id']}  {state:8} {fjqueue.label(job)}")
 
 
 def refresh_badges(func):
@@ -788,11 +879,43 @@ def cmd_cosmic_files(args):
         raise Abort(f"Left {fjcosmic.config_path()} alone: it isn't a list I can edit safely ({e}).")
 
 
+def cmd_panel(args):
+    """Show the status as the COSMIC panel applet, or as a tray icon (any desktop)."""
+    import fjcosmic
+    what = args[0] if args else ""
+    if what == "applet":
+        if not os.path.exists(os.path.join(fj.BINDIR, "cosmic-applet-filejump")):
+            raise Abort("The COSMIC applet isn't installed. Install it with: ./install.sh --cosmic-applet")
+        try:
+            added = fjcosmic.add_applet()
+            if not added:
+                # Already there: take it out and put it back, so the panel starts the newly installed version
+                # (the panel doesn't restart applets by itself).
+                fjcosmic.remove_applet()
+                time.sleep(2)
+                fjcosmic.add_applet()
+        except ValueError as e:
+            raise Abort(f"Couldn't add the applet to the panel ({e}). Add “{fj.APP_NAME}” yourself in "
+                        "Settings > Desktop > Panel > Configure panel applets.")
+        fj.save_config({("app", "panel"): "applet"})
+        subprocess.run(["pkill", "-f", os.path.join(fj.BINDIR, "[f]ilejump-tray")], capture_output=True)
+        print("The FileJump Backup applet is " + ("now in the top panel." if added else "restarted in the panel.")
+              + " Click it to see what the backup is doing; right-click for the menu.")
+    elif what == "icon":
+        removed = fjcosmic.remove_applet()
+        fj.save_config({("app", "panel"): "icon"})
+        subprocess.Popen([os.path.join(fj.BINDIR, "filejump-tray")], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(("Removed the applet; " if removed else "") + "using the tray icon.")
+    else:
+        raise Abort("Use: filejump panel applet|icon")
+
+
 def cmd_version(_):
     print(f"filejump-backup {fj.VERSION}")
 
 
-for _name in ("cmd_backup", "cmd_free", "cmd_download", "restore", "cmd_exclude", "cmd_include"):
+for _name in ("job_backup", "job_free", "job_download", "job_restore", "cmd_exclude", "cmd_include"):
     globals()[_name] = refresh_badges(globals()[_name])
 
 
@@ -800,10 +923,11 @@ COMMANDS = {"free": cmd_free, "download": cmd_download, "open": cmd_open, "histo
             "backup": cmd_backup, "sync-now": cmd_sync_now, "pause": cmd_pause, "resume": cmd_resume,
             "status": cmd_status, "notify": cmd_notify, "setup": cmd_setup, "check": cmd_check,
             "install-units": cmd_install_units, "version": cmd_version, "exclude": cmd_exclude,
-            "include": cmd_include, "cosmic-files": cmd_cosmic_files}
+            "include": cmd_include, "cosmic-files": cmd_cosmic_files, "queue": cmd_queue,
+            "run-queue": cmd_run_queue, "watch": cmd_watch, "panel": cmd_panel}
 NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify", "exclude", "include"}
-NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status", "cosmic-files"}
-TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status", "cosmic-files"}
+NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status", "cosmic-files", "watch"}
+TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status", "cosmic-files", "queue", "watch", "panel"}
 
 
 def main(argv):

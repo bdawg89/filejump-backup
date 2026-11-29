@@ -70,6 +70,8 @@ def load(name, path):
 cli = load("filejump_cli", f"{REPO}/bin/filejump")
 started = []
 cli.start_quick_sync = lambda: started.append(1)  # never touch the real systemd from a test
+cli.QUEUE_WAIT = False  # don't wait for blocked jobs; the test unblocks them itself
+import fjqueue  # noqa: E402
 quick = load("quick_sync", f"{REPO}/bin/filejump-sync")
 nightly = load("nightly", f"{REPO}/bin/filejump-nightly")
 
@@ -151,9 +153,30 @@ ok(os.path.exists(f"{R}/Documents/while-paused.txt"), "resumed: catches up")
 lock = fj.acquire_lock(0)
 write("Documents/while-locked.txt", "l")
 ok(quick.main() == 0 and not os.path.exists(f"{R}/Documents/while-locked.txt"), "skips quietly while another backup holds the lock")
-cli.LOCK_WAIT = 1
-ui.msgs.clear()
-ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 1 and "running" in ui.msgs[-1][1], "menu action reports a running backup")
+
+print("== the action queue ==")
+fjqueue.publish_busy({"Documents/while-locked.txt"})  # a sync is uploading this file right now
+ui.msgs.clear(); notes.clear()
+ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 0 and not ui.msgs and not os.path.exists(f"{R}/Documents/while-locked.txt"),
+   "an action on a file being uploaded waits in the queue: no error")
+ok(len(fjqueue.jobs()) == 1 and notes == ["Waiting to run"], "...and says so, once")
+write("Documents/other.txt", "other")
+ok(cli.main(["backup", f"{H}/Documents/other.txt"]) == 0 and read(f"{R}/Documents/other.txt") == "other",
+   "actions on other files run right away, alongside the upload")
+ok(len(fjqueue.jobs()) == 1 and notes.count("Waiting to run") == 1, "the waiting one is still queued (and not announced again)")
+ok(cli.main(["backup", f"{H}/Documents"]) == 0 and len(fjqueue.jobs()) == 2,
+   "a folder containing a busy file waits too")
+fjqueue.clear_busy()  # that sync is done
+ok(cli.main(["run-queue"]) == 0 and read(f"{R}/Documents/while-locked.txt") == "l" and fjqueue.jobs() == [],
+   "once the sync is done the queue runs, in order")
+fjqueue.publish_busy(everything=True)  # the nightly backup
+write("Documents/night.txt", "n")
+cli.main(["backup", f"{H}/Documents/night.txt"])
+job = fjqueue.jobs()[0]
+ok(not os.path.exists(f"{R}/Documents/night.txt") and fjqueue.label(job) == "Back up now: night.txt",
+   "during the nightly backup everything waits")
+ok(cli.main(["queue", "cancel", job["id"]]) == 0 and fjqueue.jobs() == [], "a waiting action can be cancelled")
+fjqueue.clear_busy()
 os.close(lock)
 
 print("== quick sync when an upload reports errors ==")
@@ -223,7 +246,13 @@ os.remove(fj.PAUSED_FILE)
 lock = fj.acquire_lock(0)
 t0 = time.time()
 ok(nightly.main() == 0 and fj.read_time("last-start") == before and time.time() - t0 >= 1, "waits for a running sync, then skips")
-os.close(lock)
+fj.NIGHTLY_WAIT_HOURS = 0  # 0: as long as it takes
+import threading  # noqa: E402
+threading.Timer(1.5, lambda: os.close(lock)).start()  # the running sync finishes after 1.5 s
+t0 = time.time()
+ok(nightly.main() == 0 and time.time() - t0 >= 1.4 and fj.read_time("last-start") > before,
+   "nightly_wait_hours = 0: waits for the running sync, then backs up instead of skipping")
+fj.NIGHTLY_WAIT_HOURS = 0.0005
 good_manifest = manifest()
 real_remote, fj.REMOTE = fj.REMOTE, "nosuchremote:x"
 ok(nightly.main() != 0 and fj.read_time("last-failure") > 0 and "Backup FAILED" in notes, "failure recorded and notified")

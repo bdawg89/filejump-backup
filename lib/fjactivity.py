@@ -4,6 +4,7 @@ The storage backend supplies the numbers: live ones while it's transferring (Sto
 otherwise what it last wrote to the backup log (log_progress), plus the recently finished files (recent).
 """
 import glob
+import os
 import time
 
 import fjbackup as fj
@@ -41,10 +42,27 @@ def newest_log():
     return logs[-1] if logs else None
 
 
+_tail_cache = {}
+
+
 def log_tail(path=None):
+    """The end of the backup log, as lines. Re-read only when the log has changed."""
     path = path or newest_log()
     if not path:
         return []
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = (path, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key in _tail_cache:
+        return _tail_cache[key]
+    _tail_cache.clear()
+    _tail_cache[key] = _read_tail(path)
+    return _tail_cache[key]
+
+
+def _read_tail(path):
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
