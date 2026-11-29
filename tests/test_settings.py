@@ -60,6 +60,7 @@ def load(name, path):
 
 print("== exclude / include commands ==")
 cli = load("filejump_cli", f"{REPO}/bin/filejump")
+cli.start_quick_sync = lambda: None  # never touch the real systemd from a test
 msgs = []
 cli.ui.info = cli.ui.error = msgs.append
 H = f"{T}/home"

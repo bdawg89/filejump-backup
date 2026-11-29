@@ -47,6 +47,7 @@ EOF
   )
 fi
 
+[ -x "$BINDIR/filejump" ] && "$BINDIR/filejump" cosmic-files remove 2>/dev/null | sed 's/^/  /' || true
 echo "Turning off the timers…"
 systemctl --user disable --now filejump-nightly.timer filejump-sync.timer >/dev/null 2>&1 || true
 rm -f "$UNIT_DIR"/filejump-{nightly,sync}.{service,timer}

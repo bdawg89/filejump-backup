@@ -16,6 +16,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjfolders  # noqa: E402
 import fjmoves  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
@@ -40,6 +41,7 @@ def nightly():
     # What's actually in the cloud, for the badges; the old list is kept if this fails.
     if not fj.build_manifest():
         print("Couldn't list the backup; the badges keep the previous list.", file=sys.stderr)
+    fjfolders.refresh()  # folder badges, against the fresh list
 
     if rc == 0:
         fj.write_state("last-success", fj.now_iso())

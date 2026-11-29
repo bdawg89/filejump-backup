@@ -28,6 +28,8 @@ print(\"panel icon libraries: ok\")"
     python3 tests/test_e2e.py --backend fake | tail -1
     python3 tests/test_factory.py | tail -1
     python3 tests/test_rc.py | tail -1
+    python3 tests/test_nautilus.py | tail -1
+    python3 tests/test_cosmic.py | tail -1
     python3 tests/test_settings.py 2>/dev/null | tail -1
     tests/test_install.sh | tail -1
   ' || status=1

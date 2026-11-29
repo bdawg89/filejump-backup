@@ -10,6 +10,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjfolders  # noqa: E402
 
 CLI = os.path.join(fj.BINDIR, "filejump")
 SYNCED, PENDING, CLOUD = "emblem-filejump-synced", "emblem-filejump-pending", "emblem-filejump-cloud"
@@ -25,18 +26,41 @@ class FileJumpBackup(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvid
         self._excludes = None
         self._excludes_mtime = None
         self._tracked = {}
-        self._seen_manifest = self._manifest_id()
+        self._folders_db = None
+        self._folders_db_id = None
+        self._live_pending = set()  # folders with a not-yet-backed-up file shown since the last folder status
+        self._seen_manifest = self._status_id()
         GLib.timeout_add_seconds(3, self._refresh_if_manifest_changed)
 
     # ---------- what's on FileJump ----------
 
     @staticmethod
-    def _manifest_id():
+    def _manifest_id(path=None):
         try:
-            st = os.stat(fj.MANIFEST)
+            st = os.stat(path or fj.MANIFEST)
             return st.st_ino, st.st_mtime_ns
         except OSError:
             return None
+
+    def _status_id(self):
+        return self._manifest_id(), self._manifest_id(fjfolders.path())
+
+    def _folder_state(self, rel):
+        """fjfolders state of a folder, or None if it isn't listed (yet)."""
+        db_id = self._manifest_id(fjfolders.path())
+        if db_id is None:
+            return None
+        try:
+            if db_id != self._folders_db_id:
+                if self._folders_db is not None:
+                    self._folders_db.close()
+                self._folders_db = sqlite3.connect(f"file:{fjfolders.path()}?mode=ro", uri=True)
+                self._folders_db_id = db_id
+            row = self._folders_db.execute("SELECT state FROM folders WHERE path = ?", (rel,)).fetchone()
+        except sqlite3.Error:
+            self._folders_db_id = None
+            return None
+        return row[0] if row else None
 
     def _remote_size(self, rel):
         db_id = self._manifest_id()
@@ -64,8 +88,10 @@ class FileJumpBackup(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvid
         return self._excludes.file_excluded(rel)
 
     def _refresh_if_manifest_changed(self):
-        current = self._manifest_id()
+        current = self._status_id()
         if current != self._seen_manifest:
+            if current[1] != self._seen_manifest[1]:
+                self._live_pending.clear()  # the new folder status covers what we'd seen
             self._seen_manifest = current
             tracked, self._tracked = self._tracked, {}
             for info in tracked.values():
@@ -75,11 +101,14 @@ class FileJumpBackup(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvid
     # ---------- badges ----------
 
     def update_file_info(self, file):
-        if not fj.CONFIGURED or file.get_uri_scheme() != "file" or file.is_directory():
+        if not fj.CONFIGURED or file.get_uri_scheme() != "file":
             return
         path = file.get_location().get_path()
         rel = fj.rel_of(path) if path else None
         if rel is None:
+            return
+        if file.is_directory():
+            self._folder_badge(file, path, rel)
             return
         if fj.is_placeholder(path):
             file.add_emblem(CLOUD)
@@ -95,9 +124,34 @@ class FileJumpBackup(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvid
             return
         # FileJump (WebDAV) keeps no modtimes or hashes, so size is what rclone itself compares.
         file.add_emblem(SYNCED if remote == size else PENDING)
+        self._track(path, file)
+        if remote != size:
+            self._mark_folders_pending(rel)
+
+    def _track(self, path, file):
         if len(self._tracked) >= MAX_TRACKED:
             self._tracked.pop(next(iter(self._tracked)))
         self._tracked[path] = file
+
+    def _folder_badge(self, file, path, rel):
+        self._excluded(rel)  # refreshes the cached rules if the exclude list changed
+        if self._excludes.which_pattern(rel, is_dir=True):
+            return
+        state = fjfolders.PENDING if rel in self._live_pending else self._folder_state(rel)
+        if state is None:  # no folder status yet, or nothing in it gets backed up
+            return
+        file.add_emblem({fjfolders.SYNCED: SYNCED, fjfolders.PENDING: PENDING, fjfolders.CLOUD: CLOUD}[state])
+        self._track(path, file)
+
+    def _mark_folders_pending(self, rel):
+        """A file Nautilus is showing isn't backed up yet: show its folders as waiting too, right away."""
+        folder = os.path.dirname(rel)
+        while folder and folder not in self._live_pending:
+            self._live_pending.add(folder)
+            info = self._tracked.get(os.path.join(fj.HOME, folder))
+            if info is not None:
+                GLib.idle_add(lambda i=info: i.invalidate_extension_info() and False)
+            folder = os.path.dirname(folder)
 
     # ---------- right-click menu ----------
 

@@ -145,25 +145,58 @@ Open it from the panel menu, or **FileJump Backup** in your app launcher. It sho
 
 ### Badges (Nautilus)
 
-| Badge | Meaning |
-|---|---|
-| Green tick | Backed up: the cloud has this file at the same size |
-| Blue arrows | Waiting to upload: new or changed since the last upload |
-| Cloud | Online only: double-click to download |
-| none | Excluded from the backup on purpose, or the backup hasn't been listed yet (after the first nightly run) |
+| Badge | On a file | On a folder |
+|---|---|---|
+| Green tick | Backed up: the cloud has this file at the same size | Everything in it is backed up |
+| Blue arrows | Waiting to upload: new or changed since the last upload | Something in it is waiting to upload |
+| Cloud | Online only: double-click to download (also on a folder shortcut) | Everything in it is online-only |
+| none | Excluded on purpose, or the backup hasn't been listed yet | Excluded, empty, or not checked yet |
+
+**Folder badges:**
+- **Where they come from:** the 15-minute sync and the nightly backup work them out while scanning (they
+  already look at every file), and save them in `folders.sqlite` in the state folder.
+- **They react straight away:** when Files shows a file waiting to upload, the folders above it switch to
+  waiting at once. Right-click actions start a sync so their folders catch up within seconds.
+- **While syncing is paused:** nothing uploads, but the 15-minute run still updates the folder badges.
 
 ### Right-click menu (Nautilus)
 
 | Item | What it does |
 |---|---|
 | **Back up now** | Uploads the selected files or folders immediately |
-| **Free up space** | Moves them to the cloud and leaves small `name.cloud` placeholders |
+| **Free up space** | Moves them to the cloud and leaves small `name.cloud` placeholders; a whole folder becomes one shortcut |
 | **Always keep on this device** | Downloads online-only files back (placeholders, or whole folders) |
 | **Version history…** | One file: lists older versions. Pick one and click **Restore**. |
 | **Don't back up** / **Back up again** | Adds or removes an exclusion for exactly these files or folders |
 
-**Placeholders (`.cloud`)** are tiny files. You can move and rename them; the file downloads to wherever
-the placeholder is, under its new name. A download won't overwrite a different file with the same name.
+### COSMIC Files
+
+COSMIC Files can't show badges yet; there's an open request for it,
+[pop-os/cosmic-files#1935](https://github.com/pop-os/cosmic-files/issues/1935).
+
+It does have custom right-click actions, so the installer adds ours there:
+- **Back up now**, **Free up space**, **Always keep on this device**, **Version history…** (files),
+  **Don't back up** and **Back up again**.
+- COSMIC Files can't yet show actions only for certain files, so they appear for everything. On the
+  wrong kind of item, an action just says so (for example "There are no online-only files here").
+- Your own actions in `~/.config/cosmic/com.system76.CosmicFiles/v1/context_actions` are kept.
+  `filejump cosmic-files remove` takes ours out again, and so does the uninstaller.
+- Double-clicking a `.cloud` placeholder works in COSMIC Files too.
+
+**Placeholders (`.cloud`)** are tiny files.
+- You can move and rename them; the file downloads to wherever the placeholder is, under its new name.
+- A download won't overwrite a different file with the same name.
+- Deleting a placeholder leaves the file in online-only storage (`cloud_only`).
+
+**Freeing a whole folder** replaces it with one shortcut, `Folder.cloud`, shown with a folder-and-cloud icon:
+- **To get it back:** double-click it, or right-click > **Always keep on this device**. The whole
+  folder downloads back to where it was, empty subfolders included, and opens.
+- **What it lists:** every file and where it is in online-only storage, so files freed earlier, or
+  renamed, come back to the right place.
+- **When it stays a folder:** if something in it can't go online-only (excluded files, or files that
+  changed meanwhile). Then each freed file gets its own placeholder as above.
+- **If part of a download fails:** the folder comes back with a placeholder for each missing file, so
+  you can retry those.
 
 **Restoring a version** replaces the file on your computer. The current version is saved to the history
 first, so a restore can be undone.
@@ -447,7 +480,7 @@ So the speed comes from three things:
 | `~/.config/systemd/user/filejump-{nightly,sync}.{service,timer}` | Schedule (written by `filejump install-units`) |
 | `~/.config/autostart/filejump-tray.desktop` | Starts the panel icon at login |
 | `~/.config/filejump-backup/` | `config.ini`, `excludes.txt`, `rclone-pass.gpg` |
-| `~/.local/state/filejump-backup/` | `manifest.sqlite`, last success/failure, pause; `logs/` |
+| `~/.local/state/filejump-backup/` | `manifest.sqlite` (what's in the cloud), `folders.sqlite` (folder badges), last success/failure, pause; `logs/` |
 
 ---
 
@@ -472,7 +505,8 @@ those too. **Your cloud backup is never touched.**
 - **Remotes without modification times or hashes** (e.g. some WebDAV services) can't notice an edit
   that leaves a file exactly the same size.
 - **Interrupted uploads restart from the beginning** on most remotes.
-- **Badges need Nautilus.** Dolphin, Nemo, Thunar and COSMIC Files don't get badges or the menu.
+- **Badges need Nautilus.** COSMIC Files gets the right-click actions but no badges (see above).
+  Dolphin, Nemo and Thunar get neither.
 - **Online-only files** are in `cloud_only`, outside the version history, until you download them again.
 
 ---
@@ -535,6 +569,14 @@ python3 tests/test_rc.py
 ```
 
 ```bash
+python3 tests/test_nautilus.py
+```
+
+```bash
+python3 tests/test_cosmic.py
+```
+
+```bash
 python3 tests/test_settings.py
 ```
 
@@ -554,10 +596,14 @@ tests/test_distros.sh
    service, and that a new minimal backend plugs in.
 3. **`test_rc.py`** checks that live progress only ever sends its password to the rclone process a
    run started: never to another program holding the port, and never when nothing is running.
-4. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
+4. **`test_nautilus.py`** drives the Nautilus extension through a stand-in for Nautilus: file and folder
+   badges, folders reacting to a new file straight away, and the right-click menu.
+5. **`test_cosmic.py`** checks the COSMIC Files actions: your own actions kept, ours refreshed without
+   duplicates, removed cleanly, and an unreadable file left alone.
+6. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
    and password storage with a throwaway GPG keyring.
-5. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
+7. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
    uninstalls.
-6. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
+8. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
 
 All code runs straight from a checkout too: `bin/filejump check`.

@@ -219,7 +219,11 @@ mv -f "$MANIFEST_LIST.new" "$MANIFEST_LIST"
 command -v update-mime-database >/dev/null && update-mime-database "$SHAREDIR/mime" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t -f "$ICONDIR/hicolor" >/dev/null 2>&1 || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$SHAREDIR/applications" >/dev/null 2>&1 || true
-command -v xdg-mime >/dev/null && xdg-mime default filejump-open.desktop application/x-filejump-cloud >/dev/null 2>&1 || true
+command -v xdg-mime >/dev/null && xdg-mime default filejump-open.desktop application/x-filejump-cloud application/x-filejump-cloud-folder >/dev/null 2>&1 || true
+# COSMIC Files can't show badges yet, but it can offer our right-click actions.
+if [ "$GUI" = 1 ] && command -v cosmic-files >/dev/null; then
+  "$BINDIR/filejump" cosmic-files install | sed 's/^/  /' || warn "couldn't add the COSMIC Files actions"
+fi
 say "  ok ($(wc -l < "$MANIFEST_LIST") files)"
 
 case ":$PATH:" in *":$BINDIR:"*) ;; *) warn "$BINDIR isn't on your PATH; add it to run \`filejump\` by name." ;; esac

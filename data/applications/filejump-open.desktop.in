@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Download online-only file
+Name=Download online-only file or folder
 Comment=Download an online-only file and open it
 Icon=application-x-filejump-cloud
 Exec=@BINDIR@/filejump open %f
-MimeType=application/x-filejump-cloud;
+MimeType=application/x-filejump-cloud;application/x-filejump-cloud-folder;
 NoDisplay=true
 Terminal=false

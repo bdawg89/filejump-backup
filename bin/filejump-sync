@@ -13,6 +13,7 @@ if LIBDIR.startswith("@"):  # running from a source checkout
     LIBDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")
 sys.path.insert(0, LIBDIR)
 import fjbackup as fj  # noqa: E402
+import fjfolders  # noqa: E402
 import fjmoves  # noqa: E402
 from fjcloud import Area  # noqa: E402
 
@@ -47,6 +48,7 @@ def main():
         print("Not set up:", *problems, sep="\n  ", file=sys.stderr)
         return 1
     if fj.paused_until():
+        fjfolders.refresh()  # nothing uploads, but the folder badges still follow what you do
         return 0
     fd = fj.acquire_lock(0)
     if fd is None:  # the nightly sync (or a menu action) is running
@@ -61,7 +63,10 @@ def sync():
     started = time.time()
     since = fj.read_time("quick-since") or fj.read_time("last-start") or started - 86400
     files, big = {}, []
+    folders = fjfolders.Tally()
     for rel, st in fj.scan_source():
+        if folders.usable:
+            folders.add(rel, st.st_size)
         # ctime too: copies that keep an old mtime (camera imports, cp -p, unzip) still count.
         if max(st.st_mtime, st.st_ctime) >= since - MARGIN:
             files[rel] = st.st_size
@@ -78,9 +83,11 @@ def sync():
                 files, missed = {}, True
             if missed:
                 fj.manifest_update(upsert=files.items())
+                folders.save()
                 fj.write_state("quick-last-failure", fj.now_iso())
                 return r.returncode
         fj.manifest_update(upsert=files.items())
+    folders.save()
     fj.write_state("quick-since", fj.datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"))
     fj.write_state("quick-last-success", fj.now_iso())
     return 0

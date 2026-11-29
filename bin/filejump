@@ -14,6 +14,7 @@
   filejump history FILE       pick an older version and restore it
   filejump exclude PATH...    stop backing these up
   filejump include PATH...    back these up again
+  filejump cosmic-files install|remove   add/remove the right-click actions in COSMIC Files
   filejump install-units [--no-enable]   (re)write the systemd timers from the config
   filejump notify SUMMARY [BODY] [URGENCY]
   filejump version
@@ -74,7 +75,7 @@ class UI:
                 print(f"{i}) " + "  ".join(row[1:]))
             pick = input("Number (blank to cancel): ").strip() if sys.stdin.isatty() else ""
             return rows[int(pick) - 1][0] if pick.isdigit() and 0 < int(pick) <= len(rows) else None
-        args = ["--list", "--text", html.escape(text), "--ok-label", ok, "--width", "520", "--height", "380",
+        args = ["--list", "--text", html.escape(text, quote=False), "--ok-label", ok, "--width", "520", "--height", "380",
                 "--hide-column", str(len(columns) + 1), "--print-column", str(len(columns) + 1)]
         for c in columns:
             args += ["--column", c]
@@ -95,7 +96,7 @@ class UI:
                                            "--auto-close", "--no-cancel", "--width", "420", "--text", ""],
                                           stdin=subprocess.PIPE, text=True)
         try:
-            self._prog.stdin.write("# " + html.escape(text) + "\n")
+            self._prog.stdin.write("# " + html.escape(text, quote=False) + "\n")
             self._prog.stdin.flush()
         except BrokenPipeError:
             pass
@@ -160,9 +161,26 @@ def cmd_backup(paths):
 
 # ---------- free up space ----------
 
+def collapse_folders(folders):
+    """Turn fully online-only folders into one shortcut each. Returns (shortcuts made, [(name, why not)])."""
+    made, kept = [], []
+    for folder in folders:
+        shortcut, why = fj.collapse_folder(folder)
+        if shortcut:
+            made.append(shortcut)
+        else:
+            kept.append((os.path.basename(folder.rstrip("/")), why))
+    return made, kept
+
+
 def cmd_free(paths):
+    folders = [os.path.abspath(p) for p in paths if os.path.isdir(p) and not os.path.islink(p)]
     files = [(a, r) for a, r in fj.iter_files(paths, fj.Excludes()) if not fj.is_placeholder(a)]
     if not files:
+        made, _ = collapse_folders(folders)  # already all online-only: just tidy into shortcuts
+        if made:
+            fj.notify("Freed up space", f"{plural(len(made), 'folder')} now a single online-only shortcut")
+            return
         ui.info("There's nothing here to free up. Files that are excluded from the backup, "
                 "or already online-only, stay as they are.")
         return
@@ -170,7 +188,9 @@ def cmd_free(paths):
     total = sum(s.st_size for s in st.values())
     if not ui.question(f"Free up {fj.human_size(total)} by making {plural(len(files), 'file')} online-only?\n\n"
                        f"They'll be removed from this computer and kept only in {fj.CLOUD_NAME}. "
-                       "You can download them again any time by double-clicking them.", ok="Free up space"):
+                       "You can download them again any time by double-clicking them."
+                       + ("\n\nEach folder becomes a single shortcut; double-click it to download the whole "
+                          "folder again." if folders else ""), ok="Free up space"):
         return
     rels = list(st)
     backend = fj.cloud()
@@ -208,13 +228,20 @@ def cmd_free(paths):
         fj.manifest_update(delete=freed)
     ui.done()
 
+    made, kept = collapse_folders(folders)
     freed_bytes = sum(st[r].st_size for r in freed)
     left = len(files) - len(freed)
     if freed:
-        fj.notify("Freed up space", f"{fj.human_size(freed_bytes)} — {plural(len(freed), 'file')} now online-only")
+        fj.notify("Freed up space", f"{fj.human_size(freed_bytes)} — {plural(len(freed), 'file')} now online-only"
+                  + (f", {plural(len(made), 'folder')} now a single shortcut" if made else ""))
+    notes = []
     if left:
-        ui.info(f"Freed up {fj.human_size(freed_bytes)}. {plural(left, 'file')} stayed on this computer because "
-                f"they couldn't be confirmed in {fj.CLOUD_NAME} or changed while freeing up space.")
+        notes.append(f"{plural(left, 'file')} stayed on this computer because they couldn't be confirmed in "
+                     f"{fj.CLOUD_NAME} or changed while freeing up space.")
+    notes += [f"“{name}” stays a folder (with an online-only placeholder for each freed file): {why}."
+              for name, why in kept if freed]
+    if notes:
+        ui.info(f"Freed up {fj.human_size(freed_bytes)}.\n\n" + "\n".join(notes))
 
 
 # ---------- download (always keep on this device) ----------
@@ -233,16 +260,21 @@ def placeholders_in(paths):
 
 def cmd_download(paths):
     """Returns the local paths that were downloaded."""
-    entries, conflicts = [], []
+    entries, conflicts, folders = [], [], []
     for ph in placeholders_in(paths):
         ph_rel = fj.rel_of(ph)
         if ph_rel is None:
             continue
-        stored, size = fj.read_placeholder(ph)
         target = ph_rel[:-len(fj.PLACEHOLDER_SUFFIX)]
         if os.path.lexists(os.path.join(fj.HOME, target)):
             conflicts.append(target)
+        elif fj.is_folder_placeholder(ph):  # a whole folder: every file in it, back to where it was
+            info = fj.read_folder_placeholder(ph)
+            mine = [(None, None, stored, f"{target}/{inner}", size) for stored, size, inner in info["files"]]
+            folders.append((ph, ph_rel, target, info["dirs"], mine))
+            entries += mine
         else:
+            stored, size = fj.read_placeholder(ph)
             entries.append((ph, ph_rel, stored, target, size))
     if not entries:
         if conflicts:
@@ -274,9 +306,24 @@ def cmd_download(paths):
         fj.manifest_update(upsert=[(e[3], e[4]) for e in backed])
 
         for e in got:
-            os.remove(e[0])
-        if got:  # tidy the placeholder copies the backup picked up
-            backend.delete(Area.BACKUP, [e[1] for e in got])
+            if e[0]:
+                os.remove(e[0])
+        tidy = [e[1] for e in got if e[1]]
+        got_set = set(got)
+        for ph, ph_rel, target, dirs, mine in folders:
+            missing = [e for e in mine if e not in got_set]
+            if len(missing) == len(mine):
+                continue  # nothing came down: keep the folder shortcut as it was
+            for d in dirs:
+                os.makedirs(os.path.join(fj.HOME, target, d), exist_ok=True)
+            for e in missing:  # whatever didn't download stays online-only, as a file placeholder
+                local = os.path.join(fj.HOME, e[3]) + fj.PLACEHOLDER_SUFFIX
+                os.makedirs(os.path.dirname(local), exist_ok=True)
+                fj.write_placeholder(local, e[2], e[4])
+            os.remove(ph)
+            tidy.append(ph_rel)
+        if tidy:  # tidy the placeholder copies the backup picked up
+            backend.delete(Area.BACKUP, tidy)
     ui.done()
 
     failed = len(entries) - len(got)
@@ -291,7 +338,13 @@ def cmd_download(paths):
 
 
 def cmd_open(paths):
-    for p in cmd_download(paths[:1]):
+    placeholder = os.path.abspath(paths[0])
+    folder = fj.is_folder_placeholder(placeholder)
+    got = cmd_download(paths[:1])
+    if folder:  # open the folder that came back, not every file in it
+        target = placeholder[:-len(fj.PLACEHOLDER_SUFFIX)]
+        got = [target] if got and os.path.isdir(target) else []
+    for p in got[:1]:
         subprocess.Popen(["xdg-open", p], start_new_session=True)
 
 
@@ -361,6 +414,17 @@ def restore(path, rel, version_dir, version_size):
 
 def start_quick_sync():
     subprocess.run(["systemctl", "--user", "start", "--no-block", f"{fj.SYNC_UNIT}.service"])
+
+
+def refresh_badges(func):
+    """After an action that changes what's backed up, run a sync now so the folder badges catch up."""
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        finally:
+            start_quick_sync()
+    wrapper.__name__, wrapper.__doc__ = func.__name__, func.__doc__
+    return wrapper
 
 
 def cmd_sync_now(_):
@@ -706,18 +770,40 @@ def cmd_install_units(args):
           (f", changed files every {fj.QUICK_SYNC_MINUTES} minutes." if fj.QUICK_SYNC_MINUTES > 0 else "."))
 
 
+def cmd_cosmic_files(args):
+    """Add or remove our right-click actions in COSMIC Files (it can't show badges yet)."""
+    import fjcosmic
+    what = args[0] if args else "install"
+    try:
+        if what == "install":
+            kept = fjcosmic.install()
+            print(f"Added the right-click actions to COSMIC Files ({fjcosmic.config_path()})"
+                  + (f"; kept your {kept} own action(s)." if kept else "."))
+        elif what == "remove":
+            print("Removed the right-click actions from COSMIC Files." if fjcosmic.remove()
+                  else "No FileJump actions in COSMIC Files to remove.")
+        else:
+            raise Abort("Use: filejump cosmic-files install|remove")
+    except ValueError as e:
+        raise Abort(f"Left {fjcosmic.config_path()} alone: it isn't a list I can edit safely ({e}).")
+
+
 def cmd_version(_):
     print(f"filejump-backup {fj.VERSION}")
+
+
+for _name in ("cmd_backup", "cmd_free", "cmd_download", "restore", "cmd_exclude", "cmd_include"):
+    globals()[_name] = refresh_badges(globals()[_name])
 
 
 COMMANDS = {"free": cmd_free, "download": cmd_download, "open": cmd_open, "history": cmd_history,
             "backup": cmd_backup, "sync-now": cmd_sync_now, "pause": cmd_pause, "resume": cmd_resume,
             "status": cmd_status, "notify": cmd_notify, "setup": cmd_setup, "check": cmd_check,
             "install-units": cmd_install_units, "version": cmd_version, "exclude": cmd_exclude,
-            "include": cmd_include}
+            "include": cmd_include, "cosmic-files": cmd_cosmic_files}
 NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify", "exclude", "include"}
-NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status"}
-TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status"}
+NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status", "cosmic-files"}
+TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status", "cosmic-files"}
 
 
 def main(argv):

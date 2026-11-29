@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <!-- Both use *.cloud; the first bytes tell an online-only file from a whole online-only folder. -->
   <mime-type type="application/x-filejump-cloud">
     <comment>Online-only file</comment>
     <glob pattern="*.cloud"/>
     <magic priority="90">
       <match type="string" offset="0" value="FILEJUMP-CLOUD-PLACEHOLDER"/>
+    </magic>
+  </mime-type>
+  <mime-type type="application/x-filejump-cloud-folder">
+    <comment>Online-only folder</comment>
+    <glob pattern="*.cloud"/>
+    <magic priority="90">
+      <match type="string" offset="0" value="FILEJUMP-CLOUD-FOLDER"/>
     </magic>
   </mime-type>
 </mime-info>

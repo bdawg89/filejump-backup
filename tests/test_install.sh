@@ -32,6 +32,9 @@ if [ -z "$GUI_FLAG" ]; then
   ok '[ -x "$HOME/.local/bin/filejump-tray" ] && [ -f "$XDG_DATA_HOME/nautilus-python/extensions/filejump_backup.py" ] && [ -f "$XDG_CONFIG_HOME/autostart/filejump-tray.desktop" ]' "desktop parts installed"
   ok '[ -f "$HOME/.local/share/applications/filejump-settings.desktop" ] && [ -f "$HOME/.local/lib/filejump-backup/fjsettings.py" ]' "Settings window and launcher installed"
   ok '[ -f "$HOME/.local/lib/filejump-backup/fjcloud/rclone_backend.py" ] && "$HOME/.local/bin/filejump" status >/dev/null' "cloud-service package installed and importable"
+  if command -v cosmic-files >/dev/null; then
+    ok 'grep -q "$HOME/.local/bin/filejump backup %F" "$XDG_CONFIG_HOME/cosmic/com.system76.CosmicFiles/v1/context_actions"' "COSMIC Files right-click actions added"
+  fi
   ok 'grep -q "^Exec=$HOME/.local/bin/filejump-tray$" "$XDG_CONFIG_HOME/autostart/filejump-tray.desktop"' "autostart points at the installed program"
 fi
 
@@ -82,6 +85,7 @@ ok '[ ! -e "$HOME/.local/bin/filejump-obsolete" ] && [ -x "$HOME/.local/bin/file
 echo "== uninstall =="
 "$REPO/uninstall.sh" > "$T/un1" 2>&1
 ok '[ ! -e "$HOME/.local/bin/filejump" ] && [ ! -e "$HOME/.local/lib/filejump-backup" ] && [ ! -e "$XDG_CONFIG_HOME/systemd/user/filejump-nightly.timer" ]' "uninstall removes the app and timers"
+ok '[ ! -e "$XDG_CONFIG_HOME/cosmic/com.system76.CosmicFiles/v1/context_actions" ]' "...and the COSMIC Files actions"
 ok '[ -f "$XDG_CONFIG_HOME/filejump-backup/config.ini" ] && [ -f "$XDG_STATE_HOME/filejump-backup/manifest.sqlite" ]' "...but keeps config and state"
 ok '[ -f "$T/remote/files/Pictures/cat.txt" ]' "...and never touches the backup"
 "$REPO/install.sh" --yes --no-enable $GUI_FLAG > /dev/null 2>&1 </dev/null

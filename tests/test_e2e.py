@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 T = tempfile.mkdtemp(prefix="filejump-test-")
@@ -67,6 +68,8 @@ def load(name, path):
 
 
 cli = load("filejump_cli", f"{REPO}/bin/filejump")
+started = []
+cli.start_quick_sync = lambda: started.append(1)  # never touch the real systemd from a test
 quick = load("quick_sync", f"{REPO}/bin/filejump-sync")
 nightly = load("nightly", f"{REPO}/bin/filejump-nightly")
 
@@ -183,17 +186,19 @@ ok(cli.main(["backup", f"{H}/Documents/while-locked.txt"]) == 0 and os.path.exis
 
 print("== free up space ==")
 write("Documents/sub/never-synced.txt", "not yet uploaded")
-ui.answers = [False]
-cli.main(["free", f"{H}/Documents/sub"])
+SUB_FILES = [f"{H}/Documents/sub/deep.txt", f"{H}/Documents/sub/never-synced.txt"]  # files, not the folder:
+ui.answers = [False]                                                                    # (a folder becomes one
+cli.main(["free", *SUB_FILES])                                                          # shortcut; tested later)
 ok(os.path.exists(f"{H}/Documents/sub/deep.txt"), "cancel at the confirm dialog leaves everything")
-ok(cli.main(["free", f"{H}/Documents/sub"]) == 0, "free a folder")
+ok(cli.main(["free", *SUB_FILES]) == 0, "free files")
 for name, text in (("deep.txt", "deep"), ("never-synced.txt", "not yet uploaded")):
     ok(not os.path.exists(f"{H}/Documents/sub/{name}") and fj.is_placeholder(f"{H}/Documents/sub/{name}.cloud"),
        f"{name}: local copy replaced by placeholder")
     ok(read(f"{C}/Documents/sub/{name}") == text and not os.path.exists(f"{R}/Documents/sub/{name}"),
        f"{name}: moved to Cloud_Only (out of the synced area)")
 ok("Documents/sub/deep.txt" not in manifest(), "manifest row removed")
-ok(cli.main(["free", f"{H}/Documents/sub"]) == 0 and any("nothing here to free" in m[1] for m in ui.msgs), "freeing placeholders again is a no-op")
+ok(cli.main(["free", *(f + ".cloud" for f in SUB_FILES)]) == 0 and any("nothing here to free" in m[1] for m in ui.msgs),
+   "freeing placeholders again is a no-op")
 
 print("== nightly backup ==")
 write("notes/todo.txt", "todo")
@@ -263,7 +268,7 @@ cli.cmd_history([f"{H}/Documents/sub/deep.txt"])
 ok(ui.msgs[-1][0] == "info" and "No older versions" in ui.msgs[-1][1], "file with no versions says so")
 
 print("== pause / resume ==")
-cli.start_quick_sync = lambda: notes.append("started")
+cli.start_quick_sync = lambda: notes.append("started")  # (pause/resume checks this)
 cli.cmd_pause(["2"])
 ok(fj.paused_until() and abs(fj.paused_until() - time.time() - 7200) < 5, "pause 2h writes resume time")
 cli.cmd_resume([])
@@ -312,6 +317,98 @@ ok(nightly.main() == 0 and os.path.exists(f"{R}/Videos/holiday-2026/a.mov") and 
 ok(not os.path.exists(f"{A}/{time.strftime('%Y-%m-%d')}/Videos/holiday/a.mov"),
    "...rather than re-uploading (a re-upload would have archived the old path)")
 B.upload = real_upload
+
+print("== folder badges ==")
+import fjfolders  # noqa: E402
+def folder(rel):
+    db = sqlite3.connect(fjfolders.path())
+    row = db.execute("select state from folders where path = ?", (rel,)).fetchone()
+    db.close()
+    return row[0] if row else None
+write("Album/2025/a.jpg", "a"); write("Album/2025/b.jpg", "bb"); write("Album/notes.txt", "n")
+ok(quick.main() == 0 and folder("Album") == folder("Album/2025") == fjfolders.SYNCED, "15-minute sync records folders as backed up")
+ok(folder(".cache") is None and folder(".cache/thing") is None, "excluded folders aren't listed")
+write("Album/2025/c.jpg", "new")
+ok(fjfolders.refresh() and folder("Album/2025") == folder("Album") == fjfolders.PENDING and folder("Documents") == fjfolders.SYNCED,
+   "a new file marks its folders (only) as waiting")
+ok(quick.main() == 0 and folder("Album/2025") == folder("Album") == fjfolders.SYNCED, "uploaded: backed up again")
+started.clear()
+cli.start_quick_sync = lambda: started.append(1)
+ui.answers = [True]
+cli.main(["free", *(f"{H}/Album/2025/{n}" for n in ("a.jpg", "b.jpg", "c.jpg"))])
+ok(started, "a right-click action starts a sync so the badges catch up")
+ok(fjfolders.refresh() and folder("Album/2025") == fjfolders.CLOUD and folder("Album") == fjfolders.SYNCED,
+   "folder of freed files shows as online-only; its parent (with notes.txt still here) as backed up")
+ui.answers = [True]
+cli.main(["free", f"{H}/Album/2025"])  # already all online-only: becomes one shortcut
+ok(fjfolders.refresh() and folder("Album/2025") is None and fj.is_folder_placeholder(f"{H}/Album/2025.cloud")
+   and folder("Album") == fjfolders.SYNCED, "freeing that folder turns it into a shortcut (no folder badge needed)")
+fj.write_state("paused-until", str(int(time.time()) + 600))
+write("Album/later.txt", "while paused")
+ok(quick.main() == 0 and folder("Album") == fjfolders.PENDING and not os.path.exists(f"{R}/Album/later.txt"),
+   "paused: nothing uploads, but folder badges still update")
+os.remove(fj.PAUSED_FILE)
+ok(nightly.main() == 0 and folder("Album") == fjfolders.SYNCED, "nightly backup refreshes folder badges too")
+
+print("== freeing a whole folder: one shortcut ==")
+B = fj.cloud()
+write("Trip/day1/a.jpg", "AAAA"); write("Trip/day1/b.jpg", "BB"); write("Trip/notes.txt", "notes")
+os.makedirs(f"{H}/Trip/empty/inner")
+quick.main()
+cli.cmd_free([f"{H}/Trip/day1/b.jpg"])  # freed earlier on its own...
+os.rename(f"{H}/Trip/day1/b.jpg.cloud", f"{H}/Trip/b-renamed.jpg.cloud")  # ...and its placeholder moved
+ui.answers = [True]
+cli.main(["free", f"{H}/Trip"])
+ok(not os.path.exists(f"{H}/Trip") and fj.is_folder_placeholder(f"{H}/Trip.cloud"), "freed folder replaced by one shortcut, Trip.cloud")
+info = fj.read_folder_placeholder(f"{H}/Trip.cloud")
+ok(sorted(i for _, _, i in info["files"]) == ["b-renamed.jpg", "day1/a.jpg", "notes.txt"] and "empty/inner" in info["dirs"],
+   "shortcut lists every file (incl. the one freed earlier, under its new name) and empty folders")
+ok(read(f"{C}/Trip/day1/a.jpg") == "AAAA" and read(f"{C}/Trip/day1/b.jpg") == "BB" and not os.path.exists(f"{R}/Trip/day1/a.jpg"),
+   "files are in online-only storage, out of the backup")
+ok(quick.main() == 0 and os.path.exists(f"{R}/Trip.cloud"), "the shortcut itself gets backed up")
+
+opened = []
+real_subprocess = cli.subprocess
+cli.subprocess = types.SimpleNamespace(Popen=lambda argv, **kw: opened.append(argv), run=real_subprocess.run,
+                                       DEVNULL=real_subprocess.DEVNULL, PIPE=real_subprocess.PIPE)
+cli.cmd_open([f"{H}/Trip.cloud"])
+cli.subprocess = real_subprocess
+ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA" and read(f"{H}/Trip/b-renamed.jpg") == "BB" and read(f"{H}/Trip/notes.txt") == "notes",
+   "double-click: whole folder downloaded, renamed file to its new place")
+ok(os.path.isdir(f"{H}/Trip/empty/inner") and not os.path.exists(f"{H}/Trip.cloud"), "empty folders recreated, shortcut gone")
+ok(opened == [["xdg-open", f"{H}/Trip"]], f"the folder (not each file) is opened: {opened}")
+ok(read(f"{R}/Trip/day1/a.jpg") == "AAAA" and read(f"{R}/Trip/b-renamed.jpg") == "BB" and not os.path.exists(f"{C}/Trip/day1/a.jpg"),
+   "cloud copies moved back into the backup")
+ok(not os.path.exists(f"{R}/Trip.cloud"), "the backed-up copy of the shortcut is tidied")
+
+write("Trip/day1/node_modules/x.js", "js")  # excluded: never backed up, so it can't go online-only
+ui.answers = [True]; ui.msgs.clear()
+cli.main(["free", f"{H}/Trip"])
+ok(os.path.isdir(f"{H}/Trip") and fj.is_placeholder(f"{H}/Trip/day1/a.jpg.cloud") and read(f"{H}/Trip/day1/node_modules/x.js") == "js",
+   "a folder holding excluded files stays a folder, with a placeholder per freed file")
+ok(any("stays a folder" in m[1] for m in ui.msgs if m[0] == "info"), "...and says why")
+os.remove(f"{H}/Trip/day1/node_modules/x.js"); os.rmdir(f"{H}/Trip/day1/node_modules")
+ui.answers = [True]
+cli.main(["free", f"{H}/Trip"])
+ok(fj.is_folder_placeholder(f"{H}/Trip.cloud") and not os.path.exists(f"{H}/Trip"), "freeing it again once everything is online-only makes the shortcut")
+
+real_download = B.download
+B.download = lambda area, rels, dest: real_download(area, [r for r in rels if not r.endswith("a.jpg")], dest)
+ui.msgs.clear()
+cli.cmd_download([f"{H}/Trip.cloud"])
+B.download = real_download
+ok(read(f"{H}/Trip/notes.txt") == "notes" and fj.is_placeholder(f"{H}/Trip/day1/a.jpg.cloud") and not os.path.exists(f"{H}/Trip.cloud"),
+   "partly failed download: folder comes back, the missing file stays a placeholder inside it")
+ok(ui.msgs and ui.msgs[-1][0] == "error", "...and the failure is reported")
+cli.cmd_download([f"{H}/Trip/day1/a.jpg.cloud"])
+ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA", "the missing file downloads later as usual")
+
+ui.answers = [True]
+cli.main(["free", f"{H}/Trip"])
+os.makedirs(f"{H}/Trip")  # a new folder with the same name
+ui.msgs.clear()
+ok(cli.cmd_download([f"{H}/Trip.cloud"]) == [] and fj.is_folder_placeholder(f"{H}/Trip.cloud") and ui.msgs[-1][0] == "error",
+   "won't download over an existing folder of the same name")
 
 print("== systemd timers ==")
 cli.cmd_install_units(["--no-enable"])

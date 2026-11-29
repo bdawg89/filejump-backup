@@ -177,6 +177,7 @@ load_config()
 
 PLACEHOLDER_SUFFIX = ".cloud"
 PLACEHOLDER_MAGIC = b"FILEJUMP-CLOUD-PLACEHOLDER 1\n"
+FOLDER_MAGIC = b"FILEJUMP-CLOUD-FOLDER 1\n"  # a whole freed folder, as one shortcut
 
 
 # ---------- rclone-style exclude rules ----------
@@ -459,14 +460,27 @@ def manifest_update(upsert=(), delete=()):
 
 # ---------- online-only placeholders ----------
 
-def is_placeholder(path):
+def _magic(path):
     if not path.endswith(PLACEHOLDER_SUFFIX):
-        return False
+        return None
     try:
         with open(path, "rb") as f:
-            return f.read(len(PLACEHOLDER_MAGIC)) == PLACEHOLDER_MAGIC
+            head = f.read(max(len(PLACEHOLDER_MAGIC), len(FOLDER_MAGIC)))
     except OSError:
-        return False
+        return None
+    for magic in (PLACEHOLDER_MAGIC, FOLDER_MAGIC):
+        if head.startswith(magic):
+            return magic
+    return None
+
+
+def is_placeholder(path):
+    """A .cloud placeholder: an online-only file, or a whole online-only folder."""
+    return _magic(path) is not None
+
+
+def is_folder_placeholder(path):
+    return _magic(path) == FOLDER_MAGIC
 
 
 def read_placeholder(path):
@@ -487,6 +501,98 @@ def write_placeholder(path, rel, size):
         f.write(f"path={rel}\nsize={size}\nfreed={now_iso()}\n\n".encode())
         f.write(f"This file is stored online only, in {CLOUD_NAME} ({CLOUD_ONLY}).\n"
                 "Double-click it, or right-click > Always keep on this device, to download it.\n".encode())
+
+
+def read_folder_placeholder(path):
+    """{"path": folder rel when freed, "files": [(stored rel in cloud_only, size, rel inside the folder)],
+    "dirs": [empty folders inside it]}"""
+    out = {"path": "", "files": [], "dirs": []}
+    section = None
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        f.readline()
+        for line in f:
+            line = line.rstrip("\n")
+            if line in ("[files]", "[folders]"):
+                section = line
+            elif section == "[files]" and line:
+                size, stored, inner = line.split("\t", 2)
+                out["files"].append((stored, int(size), inner))
+            elif section == "[folders]" and line:
+                out["dirs"].append(line)
+            elif section is None and line.startswith("path="):
+                out["path"] = line[5:]
+    return out
+
+
+def write_folder_placeholder(path, rel, files, dirs):
+    total = sum(size for _, size, _ in files)
+    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(FOLDER_MAGIC.decode())
+        f.write(f"path={rel}\nfiles={len(files)}\nsize={total}\nfreed={now_iso()}\n\n")
+        f.write(f"This folder is stored online only, in {CLOUD_NAME} ({CLOUD_ONLY}): {len(files)} files, "
+                f"{human_size(total)}.\nDouble-click it, or right-click > Always keep on this device, "
+                "to download it again.\n\n[files]\n")
+        f.writelines(f"{size}\t{stored}\t{inner}\n" for stored, size, inner in files)
+        f.write("[folders]\n")
+        f.writelines(f"{d}\n" for d in dirs)
+
+
+def _folder_contents(path):
+    """(files, dirs, problem) for a folder whose files should all be placeholders."""
+    files, dirs = [], []
+    for dirpath, dirnames, filenames in os.walk(path):
+        inner_dir = os.path.relpath(dirpath, path)
+        inner_dir = "" if inner_dir == "." else inner_dir + "/"
+        for d in dirnames:
+            if os.path.islink(os.path.join(dirpath, d)):
+                return None, None, "it contains links to other folders"
+        if dirpath != path and not dirnames and not filenames:
+            dirs.append(inner_dir.rstrip("/"))
+        for name in filenames:
+            full, inner = os.path.join(dirpath, name), inner_dir + name
+            if "\t" in inner or "\n" in inner:
+                return None, None, "a name in it contains a tab or line break"
+            if is_folder_placeholder(full):
+                sub, prefix = read_folder_placeholder(full), inner[:-len(PLACEHOLDER_SUFFIX)]
+                files += [(stored, size, f"{prefix}/{i}") for stored, size, i in sub["files"]]
+                dirs += [f"{prefix}/{d}" for d in sub["dirs"]]
+            elif is_placeholder(full):
+                stored, size = read_placeholder(full)
+                files.append((stored, size, inner[:-len(PLACEHOLDER_SUFFIX)]))
+            else:
+                return None, None, "not everything in it is online-only (some files are excluded or changed)"
+    return files, dirs, None
+
+
+def collapse_folder(path):
+    """Replace a folder whose files are all online-only with one folder placeholder (FOLDER.cloud).
+
+    Returns (placeholder path, None), or (None, reason) and leaves the folder as it was.
+    """
+    path = os.path.abspath(path).rstrip("/")
+    rel = rel_of(path)
+    if rel is None or not os.path.isdir(path) or os.path.islink(path):
+        return None, "it isn't a folder in the backed-up folder"
+    target = path + PLACEHOLDER_SUFFIX
+    if os.path.lexists(target):
+        return None, f"{os.path.basename(target)} already exists next to it"
+    files, dirs, problem = _folder_contents(path)
+    if problem:
+        return None, problem
+    if not files:
+        return None, "there's nothing online-only in it"
+    # Move it aside (atomic), check again that nothing new appeared, then replace it with the shortcut.
+    aside = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.filejump-collapsing")
+    os.rename(path, aside)
+    again, _, problem = _folder_contents(aside)
+    if problem or sorted(again) != sorted(files):
+        os.rename(aside, path)
+        return None, problem or "it changed while freeing up space"
+    tmp = target + ".tmp"
+    write_folder_placeholder(tmp, rel, files, dirs)
+    os.replace(tmp, target)
+    shutil.rmtree(aside)
+    return target, None
 
 
 # ---------- desktop notifications ----------
