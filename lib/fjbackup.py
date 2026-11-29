@@ -91,7 +91,7 @@ def load_config(path=None):
     global CONFIG_FILE, CONFIGURED, HOME, REMOTE, CLOUD_ONLY, ARCHIVE_ROOT, NEVER_DELETE, EXCLUDES_FILE
     global KEEP_VERSIONS_DAYS, NIGHTLY_TIME, QUICK_SYNC_MINUTES, NIGHTLY_WAIT_HOURS, RCLONE, RCLONE_CONFIG
     global PASSWORD_COMMAND, TRANSFERS, CHECKERS, CLOUD_NAME, APP_NAME, RC_PORT, STATE_DIR, LOG_DIR
-    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, RC_TOKEN_FILE
+    global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE
     CONFIG_FILE = path or CONFIG_FILE
     cp = configparser.ConfigParser(interpolation=None)
     cp.read_dict(DEFAULTS)
@@ -119,7 +119,6 @@ def load_config(path=None):
     KEEP_LOGS_DAYS = p.getint("keep_logs_days")
     MANIFEST = os.path.join(STATE_DIR, "manifest.sqlite")
     PAUSED_FILE = os.path.join(STATE_DIR, "paused-until")
-    RC_TOKEN_FILE = os.path.join(STATE_DIR, "rc-token")
     return cp
 
 
@@ -144,6 +143,24 @@ def config_problems():
     if not (shutil.which(RCLONE) or os.access(RCLONE, os.X_OK)):
         problems.append(f"rclone not found ({RCLONE}). Install rclone 1.53 or newer.")
     return problems
+
+
+def save_config(values):
+    """Set (section, key) -> value in config.ini (other settings are kept) and reload it."""
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read(CONFIG_FILE, encoding="utf-8")
+    for (section, key), value in values.items():
+        if not cp.has_section(section):
+            cp.add_section(section)
+        cp.set(section, key, str(value))
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = f"{CONFIG_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# FileJump Backup settings. See config.example.ini for what each one does.\n"
+                "# Change them with the Settings window or `filejump setup`.\n\n")
+        cp.write(f)
+    os.replace(tmp, CONFIG_FILE)
+    load_config()
 
 
 load_config()
@@ -193,27 +210,42 @@ def _glob_to_regex(glob):
 class Excludes:
     """The patterns in backup-excludes.txt, matched the way rclone matches them."""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, lines=None):
         self.file_res, self.dir_res = [], []
-        try:
-            lines = open(path or EXCLUDES_FILE, encoding="utf-8").read().splitlines()
-        except OSError:
-            lines = []
-        for line in lines + builtin_excludes():
+        self.patterns = []  # (pattern, compiled regexes), for which_pattern()
+        if lines is None:
+            try:
+                lines = open(path or EXCLUDES_FILE, encoding="utf-8").read().splitlines()
+            except OSError:
+                lines = []
+        for line in list(lines) + builtin_excludes():
             p = line.strip()
             if not p or p[0] in "#;":
                 continue
             prefix = "^" if p.startswith("/") else "(?:^|/)"
             body = p[1:] if p.startswith("/") else p
+            before = len(self.file_res), len(self.dir_res)
             if body.endswith("/**"):
                 self.dir_res.append(re.compile(prefix + _glob_to_regex(body[:-3]) + "$"))
             if body.endswith("/"):
                 self.dir_res.append(re.compile(prefix + _glob_to_regex(body[:-1]) + "$"))
             else:
                 self.file_res.append(re.compile(prefix + _glob_to_regex(body) + "$"))
+            self.patterns.append((p, self.file_res[before[0]:], self.dir_res[before[1]:]))
 
     def dir_excluded(self, rel_dir):
         return any(r.search(rel_dir) for r in self.dir_res)
+
+    def which_pattern(self, rel, is_dir=False):
+        """The first exclude pattern that matches rel (a file, or a folder if is_dir), or None."""
+        parts = rel.split("/")
+        dirs = ["/".join(parts[:n]) for n in range(1, len(parts) + (1 if is_dir else 0))]
+        for pattern, file_res, dir_res in self.patterns:
+            if not is_dir and any(r.search(rel) for r in file_res):
+                return pattern
+            if any(r.search(d) for r in dir_res for d in dirs):
+                return pattern
+        return None
 
     def file_excluded(self, rel):
         if any(r.search(rel) for r in self.file_res):
@@ -246,6 +278,36 @@ def exclude_lines():
     except OSError:
         lines = []
     return [ln.strip() for ln in lines if ln.strip() and ln.strip()[0] not in "#;"] + builtin_excludes()
+
+
+def glob_escape(text):
+    """Make a literal path safe to use as an rclone filter pattern."""
+    return re.sub(r"([*?\[\]{}\\])", r"\\\1", text)
+
+
+def exclude_pattern_for(path):
+    """The exclude pattern for exactly this file or folder, or None if it's outside the source."""
+    rel = rel_of(path)
+    if rel is None:
+        return None
+    return f"/{glob_escape(rel)}/**" if os.path.isdir(path) and not os.path.islink(path) else f"/{glob_escape(rel)}"
+
+
+def read_exclude_file():
+    """All lines of the exclude list, comments included."""
+    try:
+        with open(EXCLUDES_FILE, encoding="utf-8") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def write_exclude_file(lines):
+    os.makedirs(os.path.dirname(EXCLUDES_FILE), exist_ok=True)
+    tmp = f"{EXCLUDES_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines).rstrip("\n") + "\n")
+    os.replace(tmp, EXCLUDES_FILE)
 
 
 # ---------- paths ----------
@@ -291,7 +353,7 @@ def log_path():
 
 
 def rclone_command(*args, log=True):
-    """(argv, env) for running rclone with this config, logging and live progress."""
+    """(argv, env) for running rclone with this config and logging."""
     cmd = [RCLONE, *args]
     if RCLONE_CONFIG:
         cmd += ["--config", RCLONE_CONFIG]
@@ -301,37 +363,76 @@ def rclone_command(*args, log=True):
     env = dict(os.environ)
     if PASSWORD_COMMAND:
         env["RCLONE_PASSWORD_COMMAND"] = PASSWORD_COMMAND
-    if args and args[0] in TRANSFER_COMMANDS and RC_PORT and not rc_port_in_use():
-        cmd += ["--rc", "--rc-addr", f"{RC_HOST}:{RC_PORT}"]
-        env.update(RCLONE_RC_USER=RC_USER, RCLONE_RC_PASS=rc_token())
     return cmd, env
 
 
 def rclone(*args, log=True):
+    """Run rclone; uploads and moves also get live progress (see rc_call)."""
     cmd, env = rclone_command(*args, log=log)
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if not (args and args[0] in TRANSFER_COMMANDS and RC_PORT) or rc_port_in_use():
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    # A fresh password for this run only. It reaches rclone through its environment (readable only by
+    # this user) and the Activity window through a private file that is removed when the run ends.
+    _remove_legacy_token()
+    token = secrets.token_urlsafe(32)
+    cmd += ["--rc", "--rc-addr", f"{RC_HOST}:{RC_PORT}"]
+    env.update(RCLONE_RC_USER=RC_USER, RCLONE_RC_PASS=token)
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            stdin=subprocess.DEVNULL)
+    run_file = rc_run_file()
+    try:
+        _write_private(run_file, json.dumps({"pid": proc.pid, "port": RC_PORT, "token": token}))
+        out, err = proc.communicate()
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        _remove_run_file(run_file, proc.pid)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def transfer_flags():
     return ["--transfers", str(TRANSFERS), "--checkers", str(CHECKERS)]
 
 
-def rc_token():
-    """The remote-control password, created (readable only by you) on first use."""
+# ---------- live progress (rclone's remote control) ----------
+#
+# rclone listens on 127.0.0.1:RC_PORT during a transfer. Any local user can open a port on 127.0.0.1,
+# so the password is only ever sent after checking, via /proc, that the listening socket is owned by
+# this user AND held open by the rclone process this run started. No transfer, no file, no request.
+
+def rc_run_file():
+    base = os.environ.get("XDG_RUNTIME_DIR") or STATE_DIR  # XDG_RUNTIME_DIR is private (0700)
+    return os.path.join(base, f"filejump-backup-rc-{os.getuid()}.json")
+
+
+def _write_private(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _remove_run_file(path, pid):
     try:
-        with open(RC_TOKEN_FILE) as f:
-            token = f.read().strip()
-        if token:
-            return token
+        with open(path) as f:
+            if json.load(f).get("pid") != pid:
+                return  # another run's file
+        os.remove(path)
+    except (OSError, ValueError):
+        pass
+
+
+def _remove_legacy_token():
+    """Versions before 1.0.0 kept one long-lived password in STATE_DIR/rc-token."""
+    try:
+        os.remove(os.path.join(STATE_DIR, "rc-token"))
     except OSError:
         pass
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = f"{RC_TOKEN_FILE}.{os.getpid()}"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(secrets.token_urlsafe(24) + "\n")
-    os.replace(tmp, RC_TOKEN_FILE)
-    with open(RC_TOKEN_FILE) as f:
-        return f.read().strip()
 
 
 def rc_port_in_use():
@@ -342,20 +443,58 @@ def rc_port_in_use():
         return s.connect_ex((RC_HOST, RC_PORT)) == 0
 
 
+def _loopback_listener_inodes(port):
+    """Socket inodes listening on 127.0.0.1:port that belong to this user, from /proc/net/tcp."""
+    wanted = {f"0100007F:{port:04X}", f"7F000001:{port:04X}"}  # little- / big-endian kernels
+    inodes = set()
+    try:
+        with open("/proc/net/tcp") as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        return inodes
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 9 and fields[1] in wanted and fields[3] == "0A" and fields[7] == str(os.getuid()):
+            inodes.add(fields[9])
+    return inodes
+
+
+def _rc_listener_is_ours(pid, port):
+    inodes = _loopback_listener_inodes(port)
+    if not inodes:
+        return False
+    fd_dir = f"/proc/{int(pid)}/fd"
+    try:
+        fds = os.listdir(fd_dir)
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            link = os.readlink(os.path.join(fd_dir, fd))
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link[8:-1] in inodes:
+            return True
+    return False
+
+
 _rc_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never send this via a proxy
 
 
 def rc_call(method, timeout=0.5):
-    """Ask the running transfer something (e.g. "core/stats"); None if nothing is running."""
+    """Ask the running transfer something (e.g. "core/stats"); None if no transfer of ours is running."""
     if not RC_PORT:
         return None
     try:
-        with open(RC_TOKEN_FILE) as f:
-            token = f.read().strip()
-    except OSError:
+        with open(rc_run_file()) as f:
+            run = json.load(f)
+        pid, port, token = int(run["pid"]), int(run["port"]), str(run["token"])
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+    if not _rc_listener_is_ours(pid, port):
+        return None  # still starting, finished, or someone else is on the port: never send the password
     auth = base64.b64encode(f"{RC_USER}:{token}".encode()).decode()
-    req = urllib.request.Request(f"http://{RC_HOST}:{RC_PORT}/{method}", data=b"{}", method="POST",
+    req = urllib.request.Request(f"http://{RC_HOST}:{port}/{method}", data=b"{}", method="POST",
                                  headers={"Content-Type": "application/json", "Authorization": "Basic " + auth})
     try:
         with _rc_opener.open(req, timeout=timeout) as r:
@@ -383,6 +522,103 @@ def with_list(rels, *args):
 def unit_names(kind):
     """systemd unit names (without suffix) that run backups: kind is "nightly" or "sync"."""
     return (NIGHTLY_UNIT, LEGACY_UNITS[0]) if kind == "nightly" else (SYNC_UNIT, LEGACY_UNITS[1])
+
+
+# ---------- rclone config and its password ----------
+
+PASSWORD_KEY = "filejump-backup@localhost"
+
+
+def _rclone_base():
+    return [RCLONE] + (["--config", RCLONE_CONFIG] if RCLONE_CONFIG else [])
+
+
+def rclone_config_path():
+    try:
+        r = subprocess.run([*_rclone_base(), "config", "file"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def rclone_config_encrypted(path=None):
+    try:
+        with open(path or rclone_config_path(), "rb") as f:
+            return b"RCLONE_ENCRYPT_V" in f.read(4096)
+    except OSError:
+        return False
+
+
+def list_remotes(password_command=None):
+    """Names of the rclone remotes ("name:"). Raises RuntimeError if rclone can't read its config."""
+    env = dict(os.environ)
+    command = PASSWORD_COMMAND if password_command is None else password_command
+    if command:
+        env["RCLONE_PASSWORD_COMMAND"] = command
+    try:
+        r = subprocess.run([*_rclone_base(), "listremotes", "--ask-password=false"], env=env,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"Couldn't run rclone: {e}")
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr.strip().splitlines() or ["rclone couldn't read its config"])[-1])
+    return [x.strip() for x in r.stdout.splitlines() if x.strip()]
+
+
+def password_command_works(command=None):
+    command = PASSWORD_COMMAND if command is None else command
+    if not command:
+        return False
+    try:
+        r = subprocess.run(command, shell=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0 and r.stdout.strip() != b""
+
+
+def verify_rclone_password(password):
+    """True if password unlocks the rclone config (it's given to rclone in its environment only)."""
+    env = {k: v for k, v in os.environ.items() if k != "RCLONE_PASSWORD_COMMAND"}
+    env["RCLONE_CONFIG_PASS"] = password
+    try:
+        r = subprocess.run([*_rclone_base(), "listremotes", "--ask-password=false"], env=env,
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def store_rclone_password(password):
+    """Keep the rclone config password GPG-encrypted so backups can run unattended.
+
+    Uses a dedicated passphrase-less key (created if needed). Returns the password_command to save.
+    Raises RuntimeError with a readable message on failure.
+    """
+    if not password:
+        raise RuntimeError("The password is empty.")
+    if not shutil.which("gpg"):
+        raise RuntimeError("gpg isn't installed (package gnupg or gnupg2).")
+    if subprocess.run(["gpg", "--batch", "--list-secret-keys", PASSWORD_KEY], capture_output=True).returncode != 0:
+        r = subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
+                            f"FileJump Backup <{PASSWORD_KEY}>", "default", "default", "never"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("Couldn't create the GPG key: " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    out = os.path.join(CONFIG_DIR, "rclone-pass.gpg")
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = f"{out}.{os.getpid()}.tmp"
+    r = subprocess.run(["gpg", "--batch", "--yes", "--trust-model", "always", "--encrypt", "-r", PASSWORD_KEY,
+                        "-o", tmp], input=password.encode(), capture_output=True)
+    if r.returncode != 0:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise RuntimeError("Couldn't encrypt the password: "
+                           + (r.stderr.decode(errors="replace").strip().splitlines() or ["?"])[-1])
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out)
+    return f"gpg --quiet --batch --decrypt {out}"
 
 
 def remote_sizes(root, rels):

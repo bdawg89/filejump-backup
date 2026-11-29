@@ -27,6 +27,20 @@ if LIBDIR.startswith("@"):  # running from a source checkout
 sys.path.insert(0, LIBDIR)
 import fjactivity as act  # noqa: E402
 import fjbackup as fj  # noqa: E402
+import fjsettings  # noqa: E402
+
+_settings_window = None
+
+
+def open_settings(on_saved=None):
+    """One Settings window at a time."""
+    global _settings_window
+    if _settings_window is None:
+        _settings_window = fjsettings.SettingsWindow(on_saved=on_saved)
+        _settings_window.connect("destroy", lambda *_a: globals().update(_settings_window=None))
+        _settings_window.show_all()
+    _settings_window.present()
+    return _settings_window
 
 CLI = os.path.join(fj.BINDIR, "filejump")
 ICON_DIR = os.path.join(fj.ICONDIR, "hicolor", "scalable", "status")
@@ -174,9 +188,12 @@ class ActivityWindow(Gtk.Window):
         self.pause_button.connect("clicked", self._pause_or_resume)
         log_button = Gtk.Button(label="View log")
         log_button.connect("clicked", lambda _b: open_log())
+        settings_button = Gtk.Button(label="Settings")
+        settings_button.connect("clicked", lambda _b: open_settings(self.tray.refresh if self.tray else None))
         for b in (self.sync_button, self.pause_button):
             buttons.pack_start(b, False, False, 0)
         buttons.pack_end(log_button, False, False, 0)
+        buttons.pack_end(settings_button, False, False, 0)
         outer.pack_start(buttons, False, False, 0)
 
     @staticmethod
@@ -346,6 +363,7 @@ class Tray:
         menu.append(Gtk.SeparatorMenuItem())
         self._add(menu, "Open my files", lambda: spawn("nautilus", fj.HOME))
         self._add(menu, "View backup log", self.open_log)
+        self._add(menu, "Settings…", lambda: open_settings(self.refresh))
         menu.append(Gtk.SeparatorMenuItem())
         self._add(menu, "Quit", Gtk.main_quit)
         menu.show_all()
@@ -391,32 +409,49 @@ class Tray:
 
 
 def main():
-    lock = open(f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/filejump-tray.lock", "w")
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    want = "settings" if "--settings" in sys.argv else "activity" if "--activity" in sys.argv else ""
+    show_flag = f"{runtime}/filejump-tray-{os.getuid()}.show"
+    lock = open(f"{runtime}/filejump-tray-{os.getuid()}.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        # Already running: ask that copy to open its window instead.
-        open(f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/filejump-tray.show", "w").close()
+        # Already running: ask that copy to open the window instead.
+        with open(show_flag, "w") as f:
+            f.write(want or "activity")
         return 0
+
     if AppIndicator is None:
-        # No tray library: still offer the Activity window, which quits when closed.
+        # No tray library: still offer the windows, quitting when they close.
         print("No AppIndicator library (libayatana-appindicator), so there's no panel icon.", file=sys.stderr)
-        if "--activity" not in sys.argv:
+        if not want:
             return 1
-        win = ActivityWindow(None)
-        win.connect("hide", lambda *_a: Gtk.main_quit())
-        win.open()
+        if want == "settings":
+            win = open_settings()
+            win.connect("destroy", lambda *_a: Gtk.main_quit())
+        else:
+            win = ActivityWindow(None)
+            win.connect("hide", lambda *_a: Gtk.main_quit())
+            win.open()
         Gtk.main()
         return 0
+
     tray = Tray()
-    if "--activity" in sys.argv:
+    if want == "settings":
+        open_settings(tray.refresh)
+    elif want == "activity":
         tray.show_activity()
 
-    show_flag = f"{os.environ.get('XDG_RUNTIME_DIR', '/tmp')}/filejump-tray.show"
-
     def check_show_request():
-        if os.path.exists(show_flag):
+        try:
+            with open(show_flag) as f:
+                request = f.read().strip()
             os.unlink(show_flag)
+        except OSError:
+            return True
+        if request == "settings":
+            open_settings(tray.refresh)
+        else:
             tray.show_activity()
         return True
 

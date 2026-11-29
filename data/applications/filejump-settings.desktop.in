@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FileJump Backup Settings
+Comment=Choose what to back up, exclusions, schedule and password
+Exec=@BINDIR@/filejump-tray --settings
+Icon=filejump-backup
+Categories=Settings;Utility;
+Keywords=backup;rclone;exclude;
+Terminal=false

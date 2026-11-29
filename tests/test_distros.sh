@@ -25,6 +25,8 @@ print(\"panel icon libraries: ok\")"
     ls /usr/lib*/nautilus/extensions-*/libnautilus-python.so /usr/lib/*/nautilus/extensions-*/libnautilus-python.so 2>/dev/null | head -1 | sed "s/^/nautilus-python: /"
     command -v zenity >/dev/null && echo "zenity: ok"
     python3 tests/test_e2e.py | tail -1
+    python3 tests/test_rc.py | tail -1
+    python3 tests/test_settings.py 2>/dev/null | tail -1
     tests/test_install.sh | tail -1
   ' || status=1
 done

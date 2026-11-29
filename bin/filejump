@@ -12,6 +12,8 @@
   filejump download PATH...   bring online-only files back (Always keep on this device)
   filejump open PLACEHOLDER   download an online-only file and open it
   filejump history FILE       pick an older version and restore it
+  filejump exclude PATH...    stop backing these up
+  filejump include PATH...    back these up again
   filejump install-units [--no-enable]   (re)write the systemd timers from the config
   filejump notify SUMMARY [BODY] [URGENCY]
   filejump version
@@ -394,9 +396,55 @@ def cmd_notify(args):
               icon="filejump-tray-error" if len(args) > 2 and args[2] == "2" else "filejump-tray-ok")
 
 
+# ---------- exclusions ----------
+
+def cmd_exclude(paths):
+    """Stop backing up these files/folders (adds exact patterns to the exclude list)."""
+    lines = fj.read_exclude_file()
+    current = fj.Excludes(lines=lines)
+    added = []
+    for p in paths:
+        p = os.path.abspath(p)
+        pattern = fj.exclude_pattern_for(p)
+        rel = fj.rel_of(p)
+        if pattern is None or current.which_pattern(rel, is_dir=os.path.isdir(p)):
+            continue
+        added.append(pattern)
+    if not added:
+        ui.info("Those are already excluded (or aren't in the backed-up folder).")
+        return
+    if not any(ln.strip() == "# Excluded from the right-click menu or Settings" for ln in lines):
+        lines += ["", "# Excluded from the right-click menu or Settings"]
+    fj.write_exclude_file(lines + added)
+    fj.notify("Won't back up", f"{plural(len(added), 'item')} excluded. Copies already in {fj.CLOUD_NAME} "
+                               "move to the version history at the next nightly backup.")
+
+
+def cmd_include(paths):
+    """Back these up again (removes their exact patterns from the exclude list)."""
+    lines = fj.read_exclude_file()
+    remove, blocked = set(), []
+    for p in paths:
+        p = os.path.abspath(p)
+        pattern, rel = fj.exclude_pattern_for(p), fj.rel_of(p)
+        if pattern is None:
+            continue
+        remaining = [ln for ln in lines if ln.strip() != pattern]
+        other = fj.Excludes(lines=remaining).which_pattern(rel, is_dir=os.path.isdir(p))
+        if other:
+            blocked.append(f"{os.path.basename(p)}: excluded by “{other}”")
+        else:
+            remove.add(pattern)
+    if remove:
+        fj.write_exclude_file([ln for ln in lines if ln.strip() not in remove])
+        fj.notify("Backing up again", f"{plural(len(remove), 'item')} will be uploaded at the next sync.")
+    if blocked:
+        ui.info("These are excluded by a broader rule, which you can change in Settings > Exclusions:\n\n"
+                + "\n".join(blocked))
+
+
 # ---------- setup / check / timers ----------
 
-PASSWORD_KEY = "filejump-backup@localhost"
 MIN_RCLONE = (1, 53)
 
 
@@ -426,20 +474,6 @@ def rclone_version():
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def rclone_config_path():
-    r = rclone_plain("config", "file", stdin=subprocess.DEVNULL)
-    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-    return lines[-1] if lines else ""
-
-
-def rclone_config_encrypted(path):
-    try:
-        with open(path, "rb") as f:
-            return b"RCLONE_ENCRYPT_V" in f.read(4096)
-    except OSError:
-        return False
-
-
 def password_env(command):
     env = dict(os.environ)
     if command:
@@ -448,50 +482,24 @@ def password_env(command):
 
 
 def setup_password():
-    """Store the rclone config password GPG-encrypted, so backups can run unattended. Returns the command."""
-    if not shutil.which("gpg"):
-        print("gpg isn't installed. Install it (package gnupg / gnupg2) and run setup again.")
-        return ""
-    if subprocess.run(["gpg", "--list-secret-keys", PASSWORD_KEY], capture_output=True).returncode != 0:
-        print("Creating a GPG key just for this (no passphrase, so backups can run while you're away)…")
-        r = subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
-                            f"FileJump Backup <{PASSWORD_KEY}>", "default", "default", "never"],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            print("Couldn't create the key:", (r.stderr.strip().splitlines() or ["unknown error"])[-1])
-            return ""
-    out = os.path.join(fj.CONFIG_DIR, "rclone-pass.gpg")
-    os.makedirs(fj.CONFIG_DIR, exist_ok=True)
+    """Ask for the rclone config password, check it, and store it GPG-encrypted. Returns the command."""
     while True:
         pw = getpass.getpass("rclone config password (not shown): ")
         if pw and pw == getpass.getpass("Again, to confirm: "):
             break
         print("They didn't match (or were empty). Try again.")
-    r = subprocess.run(["gpg", "--batch", "--yes", "--trust-model", "always", "--encrypt", "-r", PASSWORD_KEY,
-                        "-o", out], input=pw.encode(), capture_output=True)
-    del pw
-    if r.returncode != 0:
-        print("Couldn't encrypt the password:", r.stderr.decode(errors="replace").strip().splitlines()[-1:])
+    if not fj.verify_rclone_password(pw):
+        print("That password doesn't unlock your rclone config, so it wasn't stored.")
         return ""
-    os.chmod(out, 0o600)
-    return f"gpg --quiet --batch --decrypt {out}"
-
-
-def write_config(values):
-    import configparser
-    cp = configparser.ConfigParser(interpolation=None)
-    cp.read(fj.CONFIG_FILE, encoding="utf-8")
-    for (section, key), value in values.items():
-        if not cp.has_section(section):
-            cp.add_section(section)
-        cp.set(section, key, str(value))
-    os.makedirs(os.path.dirname(fj.CONFIG_FILE), exist_ok=True)
-    tmp = fj.CONFIG_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("# FileJump Backup settings. See config.example.ini for what each one does.\n"
-                "# After changing the schedule, run: filejump install-units\n\n")
-        cp.write(f)
-    os.replace(tmp, fj.CONFIG_FILE)
+    try:
+        command = fj.store_rclone_password(pw)
+    except RuntimeError as e:
+        print(e)
+        return ""
+    finally:
+        del pw
+    print("Stored.")
+    return command
 
 
 def install_default_excludes():
@@ -511,13 +519,13 @@ def cmd_setup(_):
         raise Abort("rclone isn't installed (or isn't on PATH). Install rclone 1.53 or newer first.")
     if ver < MIN_RCLONE:
         raise Abort(f"rclone {ver[0]}.{ver[1]} is too old; 1.53 or newer is needed (see rclone.org/install).")
-    conf = rclone_config_path()
+    conf = fj.rclone_config_path()
     if not conf or not os.path.exists(conf):
         raise Abort("rclone has no remotes yet. Run `rclone config` to add your cloud storage, then run setup again.")
 
     pw_cmd = fj.PASSWORD_COMMAND
-    if rclone_config_encrypted(conf):
-        works = bool(pw_cmd) and subprocess.run(pw_cmd, shell=True, capture_output=True).returncode == 0
+    if fj.rclone_config_encrypted(conf):
+        works = fj.password_command_works(pw_cmd)
         if works:
             print("Your rclone config is encrypted; the saved password command works.")
         else:
@@ -568,7 +576,7 @@ def cmd_setup(_):
     name_default = fj.CLOUD_NAME if fj.CONFIGURED else remote.rstrip(":").replace("_", " ").title()
     cloud_name = ask("What should the app call this storage (e.g. in “stored online in …”)", name_default)
 
-    write_config({
+    fj.save_config({
         ("backup", "source"): source, ("backup", "remote"): dest, ("backup", "archive"): archive,
         ("backup", "cloud_only"): cloud_only, ("backup", "never_delete"): never_delete,
         ("backup", "keep_versions_days"): keep_days, ("backup", "excludes_file"): fj.EXCLUDES_FILE,
@@ -577,7 +585,6 @@ def cmd_setup(_):
         ("rclone", "checkers"): str(max(int(transfers) * 2, 8)) if transfers.isdigit() else fj.CHECKERS,
         ("app", "cloud_name"): cloud_name,
     })
-    fj.load_config()
     print(f"\nSaved {fj.CONFIG_FILE}")
     install_default_excludes()
     print()
@@ -607,9 +614,8 @@ def cmd_check(_):
     line(ver is not None and ver >= MIN_RCLONE,
          f"rclone {'.'.join(map(str, ver)) if ver else 'not found'} (need 1.53 or newer)")
     if fj.PASSWORD_COMMAND:
-        r = subprocess.run(fj.PASSWORD_COMMAND, shell=True, capture_output=True)
-        line(r.returncode == 0 and r.stdout.strip() != b"", "the rclone config password command works")
-    elif fj.CONFIGURED and rclone_config_encrypted(rclone_config_path()):
+        line(fj.password_command_works(), "the rclone config password command works")
+    elif fj.CONFIGURED and fj.rclone_config_encrypted(fj.rclone_config_path()):
         line(False, "rclone config is encrypted but no password_command is set (run filejump setup)")
     if not problems and ver:
         import re
@@ -723,8 +729,9 @@ def cmd_version(_):
 COMMANDS = {"free": cmd_free, "download": cmd_download, "open": cmd_open, "history": cmd_history,
             "backup": cmd_backup, "sync-now": cmd_sync_now, "pause": cmd_pause, "resume": cmd_resume,
             "status": cmd_status, "notify": cmd_notify, "setup": cmd_setup, "check": cmd_check,
-            "install-units": cmd_install_units, "version": cmd_version}
-NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify"}
+            "install-units": cmd_install_units, "version": cmd_version, "exclude": cmd_exclude,
+            "include": cmd_include}
+NEEDS_PATHS = {"free", "download", "open", "history", "backup", "notify", "exclude", "include"}
 NO_CONFIG_NEEDED = {"setup", "check", "version", "notify", "status"}
 TERMINAL_ONLY = {"setup", "check", "install-units", "version", "status"}
 

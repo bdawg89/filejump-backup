@@ -201,6 +201,7 @@ put 644 "$SRC/data/applications/filejump-open.desktop.in" "$SHAREDIR/application
 if [ "$GUI" = 1 ]; then
   put 755 "$SRC/bin/filejump-tray" "$BINDIR/filejump-tray"
   put 644 "$SRC/data/applications/filejump-activity.desktop.in" "$SHAREDIR/applications/filejump-activity.desktop"
+  put 644 "$SRC/data/applications/filejump-settings.desktop.in" "$SHAREDIR/applications/filejump-settings.desktop"
   put 644 "$SRC/data/autostart/filejump-tray.desktop.in" "$CONFIG_HOME/autostart/filejump-tray.desktop"
   put 644 "$SRC/nautilus/filejump_backup.py" "$EXTDIR/filejump_backup.py"
 fi

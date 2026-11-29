@@ -119,7 +119,20 @@ class FileJumpBackup(GObject.GObject, Nautilus.InfoProvider, Nautilus.MenuProvid
             items.append(self._item("backup", "Back up now", "backup", paths))
         if len(regular) == 1 and len(paths) == 1:
             items.append(self._item("history", "Version history…", "history", paths))
+        if not placeholders:
+            excluded = [self._excluded_any(p) for p in paths]
+            if not any(excluded):
+                items.append(self._item("exclude", "Don't back up", "exclude", paths))
+            elif all(excluded):
+                items.append(self._item("include", "Back up again", "include", paths))
         return items
+
+    def _excluded_any(self, path):
+        rel = fj.rel_of(path)
+        if rel is None:
+            return False
+        self._excluded(rel)  # refreshes the cached rules if the file changed
+        return self._excludes.which_pattern(rel, is_dir=os.path.isdir(path)) is not None
 
     def _item(self, name, label, command, paths):
         item = Nautilus.MenuItem(name=f"FileJumpBackup::{name}", label=label)

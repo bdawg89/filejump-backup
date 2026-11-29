@@ -10,6 +10,8 @@ your home folder) to **any rclone remote**: FileJump, Google Drive, Dropbox, S3,
 - **Panel icon** with a live **Activity** window showing what's uploading, how fast, and how long is left.
 - **Never-delete folders:** e.g. deleting a photo from `~/Pictures` never deletes it from the backup.
 - **Notifications** when a backup finishes or fails.
+- **Settings window** for exclusions, never-delete folders, schedule, password and more; or right-click
+  anything in Files and choose **Don't back up**.
 
 Contents:
 - [Requirements](#requirements)
@@ -111,6 +113,29 @@ failed, and nothing has succeeded since). Its menu:
 - **Resume syncing:** ends the pause and syncs now.
 - **Open my files** and **View backup log**.
 
+### Settings
+
+Open **Settings…** from the panel icon or the Activity window, or **FileJump Backup Settings** from
+your app launcher. It has five tabs:
+
+| Tab | What you can change |
+|---|---|
+| **General** | The folder to back up; the rclone remote and the backup, versions and online-only folders on it; the name used in messages; the never-delete folders |
+| **Exclusions** | What's never uploaded. **Exclude a folder…**, **Exclude a file…**, **Add a pattern…** (with examples), **Remove**. Type any path under **Check a file or folder** to see whether it's backed up and which rule excludes it. |
+| **Schedule** | Nightly backup time, how often changed files upload, how long the nightly waits for a running sync, how long versions and logs are kept |
+| **Password & account** | Whether the stored rclone config password works, and a place to store a new one (see below); **Open rclone config in a terminal** to change your cloud login or add a remote; **Test the saved settings** (runs `filejump check`) |
+| **Advanced** | Files uploaded and checked at once, the live-progress port, the rclone program and config file, and where the exclude list, state and logs live |
+
+**Save** applies the changes and updates the timers if the schedule changed. Settings that don't
+make sense (for example, no remote) are refused, and your config is left as it was.
+
+**Storing the rclone config password:**
+1. Type the password twice and click **Check and store**.
+2. rclone checks that the password actually unlocks your config. A wrong one is never stored.
+3. It's kept GPG-encrypted, and backups use it straight away.
+
+Do this again after changing the password in rclone.
+
 ### Activity window
 
 Open it from the panel menu, or **FileJump Backup** in your app launcher. It shows:
@@ -135,6 +160,7 @@ Open it from the panel menu, or **FileJump Backup** in your app launcher. It sho
 | **Free up space** | Moves them to the cloud and leaves small `name.cloud` placeholders |
 | **Always keep on this device** | Downloads online-only files back (placeholders, or whole folders) |
 | **Version history…** | One file: lists older versions. Pick one and click **Restore**. |
+| **Don't back up** / **Back up again** | Adds or removes an exclusion for exactly these files or folders |
 
 **Placeholders (`.cloud`)** are tiny files. You can move and rename them; the file downloads to wherever
 the placeholder is, under its new name. A download won't overwrite a different file with the same name.
@@ -209,8 +235,11 @@ filejump free PATH...          # make online-only
 filejump download PATH...      # bring online-only files back
 filejump open FILE.cloud       # download and open
 filejump history FILE          # version history / restore
+filejump exclude PATH...       # stop backing these up
+filejump include PATH...       # back them up again
 filejump install-units         # rewrite and turn on the timers from the config
 filejump-tray --activity       # the Activity window
+filejump-tray --settings       # the Settings window
 ```
 
 Run a backup yourself:
@@ -250,8 +279,13 @@ rclone copy mycloud:Backup_laptop_OnlineOnly ~ --progress
 Keep your rclone config password (and the crypt password, if you use crypt) somewhere other than this
 computer, e.g. a password manager. The stored copy can only be unlocked on this computer.
 
-**Change the rclone config password.** Change it with `rclone config`, then run `filejump setup` and
-answer **yes** to storing it.
+**Change the rclone config password.**
+1. In Settings, go to **Password & account**.
+2. Click **Open rclone config in a terminal** and choose *Set configuration password*.
+3. Back in Settings, type the new password under **rclone config password** and click
+   **Check and store**.
+
+Or run `filejump setup` in a terminal.
 
 **Stop everything for a while.** Use the panel icon's **Pause**, or:
 
@@ -318,8 +352,14 @@ usually because something else is using port 5590. Change `live_progress_port`. 
 - **The stored rclone password** is encrypted to a dedicated GPG key with no passphrase, so backups can
   run unattended. Anyone logged in as you on this computer can decrypt it. That's the same as the access
   rclone itself needs.
-- **Live progress** listens on `127.0.0.1` only. It needs a random password stored in
-  `~/.local/state/filejump-backup/rc-token`, which only you can read.
+- **Live progress** uses rclone's remote control on `127.0.0.1`, only while a transfer is running.
+  - Each transfer gets a new random password. It's passed to rclone in its environment and to the
+    Activity window in a file in your private runtime folder (`$XDG_RUNTIME_DIR`), deleted when the
+    transfer ends.
+  - Any local user can listen on a `127.0.0.1` port, so the window only sends the password after
+    checking in `/proc` that the listening socket belongs to you and to the rclone process that run
+    started.
+  - If someone else holds the port, the transfer runs without live progress.
 - **No root:** everything runs as your user.
 
 ---
@@ -347,9 +387,9 @@ usually because something else is using port 5590. Change `live_progress_port`. 
 
   Download reverses this. Placeholders have a `FILEJUMP-CLOUD-PLACEHOLDER` header and their own file
   type (`application/x-filejump-cloud`), which opens with `filejump open`.
-- **Live progress:** uploads run with rclone's remote control on `127.0.0.1:<live_progress_port>`. The
-  Activity window polls `core/stats` every second. Without it, the window reads rclone's progress lines
-  from the log.
+- **Live progress:** uploads run with rclone's remote control on `127.0.0.1:<live_progress_port>`, with
+  a password made for that run (see [Security](#security)). The Activity window polls `core/stats` every
+  second. Without it, the window reads rclone's progress lines from the log.
 
 **Provider-specific notes:**
 - **Server-side moves:** Free up space and Download move files on the server. On remotes without
@@ -365,14 +405,14 @@ usually because something else is using port 5590. Change `live_progress_port`. 
 | `~/.local/bin/filejump` | CLI; also what the menu and placeholders run |
 | `~/.local/bin/filejump-sync`, `filejump-nightly` | The two backup jobs |
 | `~/.local/bin/filejump-tray` | Panel icon and Activity window |
-| `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`) |
+| `~/.local/lib/filejump-backup/` | Shared code (`fjbackup.py`, `fjactivity.py`, `fjsettings.py`) |
 | `~/.local/share/nautilus-python/extensions/filejump_backup.py` | Nautilus badges and menu |
 | `~/.local/share/filejump-backup/` | Default excludes, example config, this README, the list of installed files |
 | `~/.local/share/{icons,mime,applications}/…` | Icons, the `.cloud` file type, launchers |
 | `~/.config/systemd/user/filejump-{nightly,sync}.{service,timer}` | Schedule (written by `filejump install-units`) |
 | `~/.config/autostart/filejump-tray.desktop` | Starts the panel icon at login |
 | `~/.config/filejump-backup/` | `config.ini`, `excludes.txt`, `rclone-pass.gpg` |
-| `~/.local/state/filejump-backup/` | `manifest.sqlite`, last success/failure, pause, live-progress token; `logs/` |
+| `~/.local/state/filejump-backup/` | `manifest.sqlite`, last success/failure, pause; `logs/` |
 
 ---
 
@@ -407,6 +447,14 @@ python3 tests/test_e2e.py
 ```
 
 ```bash
+python3 tests/test_rc.py
+```
+
+```bash
+python3 tests/test_settings.py
+```
+
+```bash
 tests/test_install.sh
 ```
 
@@ -416,8 +464,12 @@ tests/test_distros.sh
 
 1. **`test_e2e.py`** is the end-to-end test. It uses local folders as the "remote" and needs only
    Python and rclone.
-2. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
+2. **`test_rc.py`** checks that live progress only ever sends its password to the rclone process a
+   run started: never to another program holding the port, and never when nothing is running.
+3. **`test_settings.py`** covers the Settings window (skipped without a display), `exclude`/`include`,
+   and password storage with a throwaway GPG keyring.
+4. **`test_install.sh`** installs into a throwaway home folder, checks the result, upgrades, then
    uninstalls.
-3. **`test_distros.sh`** runs the first two in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
+5. **`test_distros.sh`** runs these in Debian, Ubuntu, Fedora and Arch containers. It needs Docker.
 
 All code runs straight from a checkout too: `bin/filejump check`.
