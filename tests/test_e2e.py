@@ -526,6 +526,29 @@ cli.cmd_download([f"{H}/Trip.cloud"])
 ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA" and not os.path.exists(f"{H}/Trip.cloud"), "one that just fits downloads")
 cli.shutil.disk_usage = real_usage
 
+print("== drives mounted inside home ==")
+write("CloudDrive/huge.bin", "cloud"); write("CloudDrive/sub/x.txt", "x"); write("DataDisk/keep.txt", "data")
+write("My Share/doc.txt", "share")
+open(f"{T}/mountinfo", "w").write(
+    f"22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"
+    f"40 22 0:50 / {H}/CloudDrive rw,nosuid,nodev - fuse.rclone filejump: rw,user_id=1000\n"
+    f"41 40 0:51 / {H}/CloudDrive/sub rw - fuse.sshfs host: rw\n"
+    f"42 22 8:17 / {H}/DataDisk rw - ext4 /dev/sdb1 rw\n"
+    f"43 22 0:52 / {H}/My\\040Share rw - cifs //nas/share rw\n")
+fj.MOUNTINFO = f"{T}/mountinfo"
+ok(fj.other_mounts() == [("CloudDrive", "fuse.rclone"), ("My Share", "cifs")],
+   f"network and FUSE mounts in home are found (not disk partitions, nested ones once): {fj.other_mounts()}")
+scanned = {rel for rel, _ in fj.scan_source()}
+ok("DataDisk/keep.txt" in scanned and not any(r.startswith(("CloudDrive/", "My Share/")) for r in scanned),
+   "the scan skips them but keeps a disk partition mounted in home")
+ok(quick.main() == 0 and not os.path.exists(f"{R}/CloudDrive") and not os.path.exists(f"{R}/My Share")
+   and read(f"{R}/DataDisk/keep.txt") == "data", "the 15-minute sync doesn't back them up")
+ok(nightly.main() == 0 and not os.path.exists(f"{R}/CloudDrive") and not os.path.exists(f"{R}/My Share"),
+   "nor does the nightly check")
+fj.MOUNTINFO = f"{T}/no-such-mountinfo"
+shutil.rmtree(f"{H}/CloudDrive"); shutil.rmtree(f"{H}/My Share")
+ok(fj.other_mounts() == [], "no mount list: nothing extra skipped")
+
 print("== deletions within 15 minutes ==")
 today = time.strftime("%Y-%m-%d")
 write("Gone/one.txt", "one"); write("Gone/keep.txt", "keep"); write("Pictures/never.jpg", "never")

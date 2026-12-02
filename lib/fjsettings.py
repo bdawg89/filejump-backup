@@ -336,7 +336,12 @@ class SettingsWindow(Gtk.Window):
         box.pack_start(self.ex_test, False, False, 0)
         self.ex_result = Gtk.Label(xalign=0, wrap=True)
         box.pack_start(self.ex_result, False, False, 0)
-        box.pack_start(self._help("The app's own logs and state are always excluded."), False, False, 6)
+        always = "The app's own logs and state are always excluded."
+        mounts = fj.other_mounts()
+        if mounts:
+            always += (" So are drives mounted here from elsewhere (network shares, cloud drives, RAM disks): "
+                       + ", ".join(f"~/{rel}" for rel, _ in mounts) + ".")
+        box.pack_start(self._help(always), False, False, 6)
         self._render_excludes()
         return box
 

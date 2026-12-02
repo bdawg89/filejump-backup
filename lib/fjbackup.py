@@ -274,7 +274,43 @@ def builtin_excludes():
         if rel:
             out.append(f"/{rel}/**")
     out += [f"/{glob_escape(rel)}/**" for rel in downloading_folders()]
+    out += [f"/{glob_escape(rel)}/**" for rel, _fstype in other_mounts()]
     return out
+
+
+# Mounted inside the home folder but not this computer's own disks: network shares, FUSE mounts (a cloud
+# drive like ~/FileJump, sshfs, phones, rootless containers) and RAM disks. Backing these up would copy
+# a whole cloud drive or server into the backup, or things that vanish at reboot. Ordinary disk
+# partitions mounted in home (ext4, btrfs, xfs, ntfs, ...) are still backed up.
+SKIP_FS_PREFIXES = ("fuse.",)
+SKIP_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs", "davfs", "sshfs",
+           "tmpfs", "ramfs", "overlay", "autofs"}
+MOUNTINFO = "/proc/self/mountinfo"
+
+
+def _unescape_mount(path):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def other_mounts(mountinfo=None):
+    """[(rel, filesystem type)] of mounts inside the home folder that aren't backed up (see SKIP_FS)."""
+    try:
+        lines = open(mountinfo or MOUNTINFO, encoding="utf-8", errors="surrogateescape").read().splitlines()
+    except OSError:
+        return []
+    home = HOME.rstrip("/") + "/"
+    out = {}
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        fields, rest = left.split(), right.split()
+        if len(fields) < 5 or not rest:
+            continue
+        point, fstype = _unescape_mount(fields[4]), rest[0]
+        if point.startswith(home) and (fstype.startswith(SKIP_FS_PREFIXES) or fstype in SKIP_FS):
+            out[point[len(home):]] = fstype
+    # Only the outermost one matters: everything below it is skipped with it.
+    rels = sorted(out)
+    return [(rel, out[rel]) for rel in rels if not any(rel.startswith(o + "/") for o in rels if o != rel)]
 
 
 DOWNLOADING = "downloading-folders"

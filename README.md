@@ -284,7 +284,9 @@ first, so a restore can be undone.
   - browser caches
   - Steam games
 
-  The app's own logs and state are always excluded.
+  The app's own logs and state are always excluded. So are drives mounted inside your home folder
+  from elsewhere: network shares (NFS, SMB), FUSE mounts such as a cloud drive mounted with
+  `rclone mount`, sshfs or a phone, and RAM disks. Disk partitions mounted in home are still backed up.
 - **One sync at a time.** A 15-minute sync that comes due while another sync runs is skipped. The
   nightly backup waits for a running sync and then runs. Set `nightly_wait_hours` to make it give up
   after that many hours and skip the night instead (0, the default, means as long as it takes).
