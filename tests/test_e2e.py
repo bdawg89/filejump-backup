@@ -487,6 +487,29 @@ ui.msgs.clear()
 ok(cli.cmd_download([f"{H}/Trip.cloud"]) == [] and fj.is_folder_placeholder(f"{H}/Trip.cloud") and ui.msgs[-1][0] == "error",
    "won't download over an existing folder of the same name")
 
+os.rmdir(f"{H}/Trip")
+class Stopped(Exception):
+    pass
+def stopped_download(area, rels, dest):  # like Stop on the job: some files here, one half-written, then killed
+    real_download(area, [r for r in rels if r.endswith("notes.txt")], dest)
+    write("Trip/day1/a.jpg", "AA")
+    raise Stopped
+B.download = stopped_download
+try:
+    cli.cmd_download([f"{H}/Trip.cloud"])
+except Stopped:
+    pass
+B.download = real_download
+ok(fj.downloading_folders() == ["Trip"] and "/Trip/**" in fj.builtin_excludes(), "a stopped folder download is remembered")
+ok(quick.main() == 0 and not os.path.exists(f"{R}/Trip/notes.txt") and not os.path.exists(f"{R}/Trip/day1/a.jpg"),
+   "...and its half-downloaded files aren't backed up")
+ok(fj.Excludes().file_excluded("Trip/day1/a.jpg"), "...nor by the nightly check (same exclude rules)")
+ui.msgs.clear()
+cli.cmd_download([f"{H}/Trip.cloud"])
+ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA" and read(f"{H}/Trip/notes.txt") == "notes" and not os.path.exists(f"{H}/Trip.cloud"),
+   "downloading it again carries on into the existing folder (the half-written file is fetched again)")
+ok(fj.downloading_folders() == [] and read(f"{R}/Trip/day1/a.jpg") == "AAAA", "...then it's backed up as normal")
+
 print("== deletions within 15 minutes ==")
 today = time.strftime("%Y-%m-%d")
 write("Gone/one.txt", "one"); write("Gone/keep.txt", "keep"); write("Pictures/never.jpg", "never")

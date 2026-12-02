@@ -91,11 +91,11 @@ class RcloneBackend(StorageBackend, PasswordProtected):
         finally:
             os.unlink(f.name)
 
-    def transfer_flags(self):
+    def transfer_flags(self, transfers=None):
         # --order-by size,mixed,50: half the slots take the biggest files, so they start at the beginning
         # instead of crawling alone at the end (most services cap each connection's speed).
         order = ["--order-by", self.s.ORDER_BY] if getattr(self.s, "ORDER_BY", "") else []
-        return ["--transfers", str(self.s.TRANSFERS), "--checkers", str(self.s.CHECKERS), *order,
+        return ["--transfers", str(transfers or self.s.TRANSFERS), "--checkers", str(self.s.CHECKERS), *order,
                 *self.provider.backend_options()]
 
     def versions_today(self):
@@ -145,8 +145,10 @@ class RcloneBackend(StorageBackend, PasswordProtected):
         return f.name
 
     def download(self, area, rels, dest_root):
+        # Fewer at once than uploads: with many parallel downloads of big files, FileJump's connections
+        # stall at a few bytes a second (too slow for rclone's timeout to notice).
         return self.run_with_list(rels, "copy", self.location(area), dest_root, "--no-traverse",
-                                  *self.transfer_flags())
+                                  *self.transfer_flags(getattr(self.s, "DOWNLOAD_TRANSFERS", None)))
 
     def download_one(self, area, rel, local_path):
         return self.run("copyto", self._at(area, rel), local_path)

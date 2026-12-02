@@ -60,6 +60,7 @@ DEFAULTS = {
         "config_file": "",
         "password_command": "",
         "transfers": "8",
+        "download_transfers": "8",
         "checkers": "16",
         "order_by": "size,mixed,50",
     },
@@ -89,7 +90,7 @@ def load_config(path=None):
     """Read config.ini into the module-level settings. Returns the ConfigParser."""
     global CONFIG_FILE, CONFIGURED, HOME, REMOTE, CLOUD_ONLY, ARCHIVE_ROOT, NEVER_DELETE, EXCLUDES_FILE
     global KEEP_VERSIONS_DAYS, NIGHTLY_TIME, QUICK_SYNC_MINUTES, NIGHTLY_WAIT_HOURS, RCLONE, RCLONE_CONFIG
-    global PASSWORD_COMMAND, TRANSFERS, CHECKERS, CLOUD_NAME, APP_NAME, RC_PORT, STATE_DIR, LOG_DIR
+    global PASSWORD_COMMAND, TRANSFERS, DOWNLOAD_TRANSFERS, CHECKERS, CLOUD_NAME, APP_NAME, RC_PORT, STATE_DIR, LOG_DIR
     global LOCKFILE, KEEP_LOGS_DAYS, MANIFEST, PAUSED_FILE, PROVIDER, _CLOUD, ORDER_BY, DETECT_MOVES, PANEL
     CONFIG_FILE = path or CONFIG_FILE
     cp = configparser.ConfigParser(interpolation=None)
@@ -112,6 +113,7 @@ def load_config(path=None):
     RCLONE_CONFIG = _path(r["config_file"].strip())
     PASSWORD_COMMAND = os.path.expanduser(r["password_command"].strip())
     TRANSFERS, CHECKERS = r.getint("transfers"), r.getint("checkers")
+    DOWNLOAD_TRANSFERS = r.getint("download_transfers")
     ORDER_BY = r["order_by"].strip()
     CLOUD_NAME = a["cloud_name"].strip() or "the cloud"
     APP_NAME = "FileJump Backup"
@@ -264,13 +266,38 @@ class Excludes:
 
 
 def builtin_excludes():
-    """The app's own logs and state are never backed up (they change during every backup)."""
+    """The app's own logs and state are never backed up (they change during every backup), nor folders
+    still being downloaded (their files are already in the cloud, and some are only partly here)."""
     out = []
     for d in (STATE_DIR, LOG_DIR):
         rel = rel_of(d)
         if rel:
             out.append(f"/{rel}/**")
+    out += [f"/{glob_escape(rel)}/**" for rel in downloading_folders()]
     return out
+
+
+DOWNLOADING = "downloading-folders"
+
+
+def downloading_folders():
+    """Folders being brought back from a folder shortcut (Folder.cloud) that haven't finished.
+
+    Listed while the download runs, and kept if it's stopped part way, until its shortcut is gone."""
+    try:
+        rels = open(os.path.join(STATE_DIR, DOWNLOADING), encoding="utf-8").read().splitlines()
+    except OSError:
+        return []
+    return [rel for rel in rels if rel and os.path.exists(os.path.join(HOME, rel) + PLACEHOLDER_SUFFIX)]
+
+
+def set_downloading(rel, on):
+    rels = [r for r in downloading_folders() if r != rel] + ([rel] if on else [])
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = os.path.join(STATE_DIR, DOWNLOADING + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("".join(r + "\n" for r in rels))
+    os.replace(tmp, os.path.join(STATE_DIR, DOWNLOADING))
 
 
 def exclude_lines():

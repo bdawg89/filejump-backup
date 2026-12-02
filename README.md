@@ -518,6 +518,11 @@ So the speed comes from three things:
   - **FileJump:** 50 at once fills about 100 Mbit/s.
   - **Faster connection:** raise it in Settings > Advanced; 100 is a good start.
   - **If the service pushes back:** lower it again. The backup log then shows `429` or "too many requests".
+- **Fewer downloads at once** (`download_transfers`, default 8): bringing back online-only files uses
+  its own, lower limit. With dozens of big downloads at once, FileJump's connections can stall at a few
+  bytes a second.
+  - **A stopped folder download:** download the `Folder.cloud` shortcut again and it carries on into the
+    folder; files already here aren't fetched again. Until it finishes, the folder isn't backed up.
 - **Biggest files first** (`order_by = size,mixed,50`): half the upload slots take the largest files,
   so a 9 GB video starts at the beginning instead of crawling alone at the end.
   - **The limit:** one big file can't go faster than one connection. Over WebDAV, rclone can't split it.

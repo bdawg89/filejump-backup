@@ -266,9 +266,10 @@ def job_download(paths):
         if ph_rel is None:
             continue
         target = ph_rel[:-len(fj.PLACEHOLDER_SUFFIX)]
-        if os.path.lexists(os.path.join(fj.HOME, target)):
+        resuming = fj.is_folder_placeholder(ph) and target in fj.downloading_folders()
+        if os.path.lexists(os.path.join(fj.HOME, target)) and not resuming:
             conflicts.append(target)
-        elif fj.is_folder_placeholder(ph):  # a whole folder: every file in it, back to where it was
+        elif fj.is_folder_placeholder(ph):  # (also: carry on with one that was stopped part way)  # a whole folder: every file in it, back to where it was
             info = fj.read_folder_placeholder(ph)
             mine = [(None, None, stored, f"{target}/{inner}", size) for stored, size, inner in info["files"]]
             folders.append((ph, ph_rel, target, info["dirs"], mine))
@@ -283,6 +284,8 @@ def job_download(paths):
             ui.info("There are no online-only files here.")
         return []
 
+    for _ph, _ph_rel, target, _dirs, _mine in folders:
+        fj.set_downloading(target, True)  # not backed up until it's all here (see fj.builtin_excludes)
     backend = fj.cloud()
     ui.progress(f"Downloading {plural(len(entries), 'file')} from {fj.CLOUD_NAME}…")
     same = [e for e in entries if e[2] == e[3]]
@@ -312,6 +315,8 @@ def job_download(paths):
     for ph, ph_rel, target, dirs, mine in folders:
         missing = [e for e in mine if e not in got_set]
         if len(missing) == len(mine):
+            if not os.path.isdir(os.path.join(fj.HOME, target)):
+                fj.set_downloading(target, False)
             continue  # nothing came down: keep the folder shortcut as it was
         for d in dirs:
             os.makedirs(os.path.join(fj.HOME, target, d), exist_ok=True)
@@ -320,6 +325,7 @@ def job_download(paths):
             os.makedirs(os.path.dirname(local), exist_ok=True)
             fj.write_placeholder(local, e[2], e[4])
         os.remove(ph)
+        fj.set_downloading(target, False)
         tidy.append(ph_rel)
     if tidy:  # tidy the placeholder copies the backup picked up
         backend.delete(Area.BACKUP, tidy)
