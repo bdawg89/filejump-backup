@@ -32,6 +32,7 @@ import html
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -258,8 +259,14 @@ def placeholders_in(paths):
             yield os.path.abspath(p)
 
 
-def job_download(paths):
-    """Returns the local paths that were downloaded."""
+SPARE_SPACE = 2 * 1024 ** 3  # left free after a download, so the disk never fills up completely
+
+
+def download_plan(paths):
+    """What downloading these placeholders would do: (entries, conflicts, folders).
+
+    entries: (placeholder or None, its rel, rel in online-only storage, rel to download to, size).
+    """
     entries, conflicts, folders = [], [], []
     for ph in placeholders_in(paths):
         ph_rel = fj.rel_of(ph)
@@ -269,7 +276,7 @@ def job_download(paths):
         resuming = fj.is_folder_placeholder(ph) and target in fj.downloading_folders()
         if os.path.lexists(os.path.join(fj.HOME, target)) and not resuming:
             conflicts.append(target)
-        elif fj.is_folder_placeholder(ph):  # (also: carry on with one that was stopped part way)  # a whole folder: every file in it, back to where it was
+        elif fj.is_folder_placeholder(ph):  # a whole folder, back to where it was (or the rest of one stopped part way)
             info = fj.read_folder_placeholder(ph)
             mine = [(None, None, stored, f"{target}/{inner}", size) for stored, size, inner in info["files"]]
             folders.append((ph, ph_rel, target, info["dirs"], mine))
@@ -277,6 +284,39 @@ def job_download(paths):
         else:
             stored, size = fj.read_placeholder(ph)
             entries.append((ph, ph_rel, stored, target, size))
+    return entries, conflicts, folders
+
+
+def space_needed(entries):
+    """Bytes the download still needs on disk. Files already here, and space rclone already set aside
+    for half-downloaded ones (it preallocates), don't count again."""
+    need = 0
+    for e in entries:
+        try:
+            st = os.lstat(os.path.join(fj.HOME, e[3]))
+            have = max(st.st_size, st.st_blocks * 512) if stat.S_ISREG(st.st_mode) else 0
+        except OSError:
+            have = 0
+        need += max(0, e[4] - have)
+    return need
+
+
+def check_space(entries, folders):
+    """Abort, before anything is downloaded, if it wouldn't fit (keeping SPARE_SPACE free)."""
+    need = space_needed(entries)
+    free = shutil.disk_usage(fj.HOME).free
+    if need + SPARE_SPACE <= free:
+        return
+    what = (os.path.basename(folders[0][2]) if len(folders) == 1 and len(folders[0][4]) == len(entries)
+            else os.path.basename(entries[0][3]) if len(entries) == 1 else plural(len(entries), "file"))
+    raise Abort(f"Not enough space to download {what}: it needs {fj.human_size(need)}, and "
+                f"{fj.human_size(free)} is free on this computer. Free up at least "
+                f"{fj.human_size(need + SPARE_SPACE - free)} and try again.")
+
+
+def job_download(paths):
+    """Returns the local paths that were downloaded."""
+    entries, conflicts, folders = download_plan(paths)
     if not entries:
         if conflicts:
             ui.error("A file with the same name already exists, so nothing was downloaded:\n" + "\n".join(conflicts))
@@ -284,6 +324,7 @@ def job_download(paths):
             ui.info("There are no online-only files here.")
         return []
 
+    check_space(entries, folders)  # again: the disk may have filled up while it waited in the queue
     for _ph, _ph_rel, target, _dirs, _mine in folders:
         fj.set_downloading(target, True)  # not backed up until it's all here (see fj.builtin_excludes)
     backend = fj.cloud()
@@ -444,12 +485,23 @@ def cmd_free(paths):
         return enqueue("free", paths)
 
 
+def fits(paths):
+    """Say so right away (rather than after waiting in the queue) if a download won't fit."""
+    entries, _conflicts, folders = download_plan(paths)
+    try:
+        check_space(entries, folders)
+    except Abort as e:
+        ui.error(str(e))
+        return False
+    return True
+
+
 def cmd_download(paths):
-    return enqueue("download", paths)
+    return enqueue("download", paths) if fits(paths) else []
 
 
 def cmd_open(paths):
-    return enqueue("open", paths[:1])
+    return enqueue("open", paths[:1]) if fits(paths[:1]) else None
 
 
 def run_action(job):

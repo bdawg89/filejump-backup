@@ -510,6 +510,22 @@ ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA" and read(f"{H}/Trip/notes.txt") == "no
    "downloading it again carries on into the existing folder (the half-written file is fetched again)")
 ok(fj.downloading_folders() == [] and read(f"{R}/Trip/day1/a.jpg") == "AAAA", "...then it's backed up as normal")
 
+print("== free space before downloading ==")
+ui.answers = [True]
+cli.main(["free", f"{H}/Trip"])
+real_usage = cli.shutil.disk_usage
+cli.shutil.disk_usage = lambda p: types.SimpleNamespace(total=10**12, used=0, free=cli.SPARE_SPACE + 5)  # 5 bytes to spare
+ui.msgs.clear()
+ok(cli.cmd_download([f"{H}/Trip.cloud"]) == [] and fj.is_folder_placeholder(f"{H}/Trip.cloud") and not os.path.exists(f"{H}/Trip"),
+   "a download that won't fit isn't started")
+ok(ui.msgs and ui.msgs[-1][0] == "error" and "Not enough space to download Trip" in ui.msgs[-1][1]
+   and "needs 11 bytes" in ui.msgs[-1][1], f"...and says how much it needs: {ui.msgs[-1:]}")
+ok(fjqueue.jobs() == [], "...without queueing it")
+cli.shutil.disk_usage = lambda p: types.SimpleNamespace(total=10**12, used=0, free=cli.SPARE_SPACE + 11)
+cli.cmd_download([f"{H}/Trip.cloud"])
+ok(read(f"{H}/Trip/day1/a.jpg") == "AAAA" and not os.path.exists(f"{H}/Trip.cloud"), "one that just fits downloads")
+cli.shutil.disk_usage = real_usage
+
 print("== deletions within 15 minutes ==")
 today = time.strftime("%Y-%m-%d")
 write("Gone/one.txt", "one"); write("Gone/keep.txt", "keep"); write("Pictures/never.jpg", "never")

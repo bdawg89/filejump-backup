@@ -521,6 +521,8 @@ So the speed comes from three things:
 - **Fewer downloads at once** (`download_transfers`, default 8): bringing back online-only files uses
   its own, lower limit. With dozens of big downloads at once, FileJump's connections can stall at a few
   bytes a second.
+  - **Free space is checked first:** a download that wouldn't leave at least 2 GB free isn't started;
+    it says how much it needs and how much to free up.
   - **A stopped folder download:** download the `Folder.cloud` shortcut again and it carries on into the
     folder; files already here aren't fetched again. Until it finishes, the folder isn't backed up.
 - **Biggest files first** (`order_by = size,mixed,50`): half the upload slots take the largest files,
